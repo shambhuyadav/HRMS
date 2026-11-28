@@ -9,6 +9,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { dayText, localDate } from '../api';
 import { PAYROLL_ESS_PANELS, PAYROLL_SCREENS, PAYROLL_TASK_QUEUES, statutoryNote } from './payroll';
 
 const session = vi.hoisted(() => ({
@@ -2279,12 +2280,15 @@ describe('hold proposals and criteria', () => {
   });
 
   it('withdraws its own proposal, renews an expired review made by someone else, and shows a hold’s record position as returned', async () => {
+    // The new review date field refuses a day before today, so the date is a month after the day the test runs (a fixed date goes stale).
+    const ONE_MONTH_MS = 30 * 24 * 60 * 60 * 1000;
+    const newReviewOn = localDate(new Date(Date.now() + ONE_MONTH_MS));
     serve({
       'GET /v1/payroll/holds/tasks/mine': [200, { items: [] }],
       'GET /v1/payroll/hold-criteria': [200, { items: [] }],
       'GET /v1/payroll/holds': [200, { items: [holdRow('h1', { proposedBy: U_ME }), holdRow('h2', { employeeCode: 'SYN-003', state: 'EXPIRED_REVIEW', version: 5 })] }],
       'POST /v1/payroll/holds/h1/withdraw': [200, holdRow('h1', { state: 'WITHDRAWN' })],
-      'POST /v1/payroll/holds/h2/renew-review': [200, holdRow('h2', { reviewDueOn: '2026-11-25' })],
+      'POST /v1/payroll/holds/h2/renew-review': [200, holdRow('h2', { reviewDueOn: newReviewOn })],
       'GET /v1/payroll/holds/h2': [200, { ...holdRow('h2', { employeeCode: 'SYN-003', state: 'EXPIRED_REVIEW' }), record: { payable: '43900.0000', held: '5000.0000', unreserved: '38900.0000', currencyCode: 'INR' } }],
     });
     renderScreen('/payroll/holds', [HOLD_READ, HOLD_PROPOSE, HOLD_DECIDE]);
@@ -2301,11 +2305,11 @@ describe('hold proposals and criteria', () => {
     const renew = screen.getByRole('form', { name: 'Renew the review of the hold of SYN-003' });
     fireEvent.click(button(renew, 'Renew the review'));
     expect(within(renew).getByText('Give the new review date and the reason.')).toBeTruthy();
-    type(renew, 'New review date', '2026-11-25');
+    type(renew, 'New review date', newReviewOn);
     type(renew, 'Why the hold continues', 'Synthetic: inquiry still open');
     fireEvent.click(button(renew, 'Renew the review'));
-    expect(await screen.findByText('The review of the hold of SYN-003 is renewed until 25 Nov 2026; the payment stays withheld.')).toBeTruthy();
-    expect(bodiesTo('POST', '/v1/payroll/holds/h2/renew-review')).toEqual([{ reviewDueOn: '2026-11-25', reason: 'Synthetic: inquiry still open', expectedVersion: 5 }]);
+    expect(await screen.findByText(`The review of the hold of SYN-003 is renewed until ${dayText(newReviewOn)}; the payment stays withheld.`)).toBeTruthy();
+    expect(bodiesTo('POST', '/v1/payroll/holds/h2/renew-review')).toEqual([{ reviewDueOn: newReviewOn, reason: 'Synthetic: inquiry still open', expectedVersion: 5 }]);
     fireEvent.click(button(table, 'Details of the hold of SYN-003 for 2026-10'));
     const detail = await screen.findByRole('region', { name: 'Hold of SYN-003 for 2026-10' });
     await waitFor(() => expect(within(detail).getByLabelText('Hold position of the record').textContent).toContain('Held by live holdsINR 5,000.00'));

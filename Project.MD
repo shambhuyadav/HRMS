@@ -1,0 +1,308 @@
+# HRMS — project handover (read this first)
+
+Last updated: **27 Nov 2026**. This file lets work carry on from another computer, or in a new Claude Code session, without starting
+over. It holds no passwords, keys or private links; those stay where this file says they are.
+
+> **For Claude Code on a new computer:** read this whole file before doing anything. Then read `deploy/README.md` before any server
+> work. The rules in section 8 are the owner's standing instructions.
+
+---
+
+## 1. What this is and where it stands
+
+- An HR management system built to the BRD **v8.2** (8 Oct 2026), the only requirements source:
+  `docs/source/HRMS_AI_Developer_Master_Prompt_v8.2.md` (SHA-256 starts `ac183bea8a3bac93`). The owner calls it "BRD Version 3" or
+  "(3).md"; the "(3)" is only a download number. Never use the older 6.1 / 7.0 / 7.1 copies.
+- **Live:** https://hrstop.duckdns.org, running **release 23** = commit `175c948` ("my 17th commit"), installed 23 Nov 2026.
+  GitHub `main` (github.com/shambhuyadav/HRMS) is the same commit. Rollback copy on the server: release 22 (`64fec6d`).
+- **Health on 26 Nov 2026:** all services active, `/ready` 200, nightly backups fine (about 5.7 MB a night), no failed services,
+  no API error lines since 23 Nov.
+- **Not production-ready yet.** It runs fine, but the go-live items in section 7 are still open.
+
+### What's in the code
+
+| Part | Where | Notes |
+|---|---|---|
+| API (Node.js 22, TypeScript, Fastify) | `apps/api/src` | `main.ts` = production start, `server.ts` = development. One folder per HR area in `modules/` (payroll, leave, attendance, hiring, appraisal, expense, …); `routes.ts` in each = its endpoints |
+| Worker (scheduler, upload scans) | `apps/api/src/worker*` | `hrms-worker.service` on the server |
+| Web app (React 18, Vite, Tailwind 4, shadcn/ui) | `apps/web/src` | `pages/` = screens, `api.ts` = calls to the API. Red HRMS brand kept |
+| Database (PostgreSQL 16) | `db/migrations` | 177 migration files (numbered up to 0311; 2 are `.draft.sql`, not applied), applied in order, checksummed once applied (never edit an applied one) |
+| Deployment | `deploy/` | scripts, nginx, systemd units, Keycloak theme and realm. **`deploy/README.md` is the server manual** |
+| Planning and evidence | `docs/` | `00_README.md` index; `10_owner_decisions.md` = what's still open for the owner; `08_verification_log.md` |
+
+`README.md` explains how to run it locally. Its line "Not deployed anywhere" is from before the first deploy on 9 Nov 2026.
+
+### Test counts at the last full runs
+
+- API and database: 318 files, 3,720 passed, plus 1 known skip (23 Nov, release 22). It takes about 75 minutes on a busy machine.
+- Web: 1,489 of 1,489 (23 Nov, release 21).
+- Type check and lint are clean.
+
+---
+
+## 2. Setting up a new computer
+
+**Not in git (copy these yourself, by USB or another private route, never email or chat):**
+
+1. The server SSH key, `D:\Oracle server\ssh-key-2026-11-03.key`. It is a PuTTY PPK file with no passphrase, so treat it like a
+   password. Keep it at the same path if you can: the commands below use it.
+2. Later, once off-server backups are set up: the backup private key (`hrms-backup-key.txt`) and a second copy of it.
+
+**Install:**
+
+- Git for Windows (gives Git Bash).
+- Node.js 22 or newer.
+- PuTTY (for `plink.exe` and `pscp.exe`; OpenSSH can't read this key).
+- VS Code with the Claude Code extension.
+
+**Then:**
+
+```powershell
+git clone https://github.com/shambhuyadav/HRMS.git D:\HRMS
+cd D:\HRMS
+npm install
+```
+
+To run it locally (a development database of your own, synthetic data), follow `README.md` "Run locally". The local database
+(`.dev-pg/`) is not in git, so each computer makes its own.
+
+**First message to Claude on the new computer:** "Read Project.MD and continue."
+
+---
+
+## 3. The live server
+
+| | |
+|---|---|
+| Address | https://hrstop.duckdns.org (Let's Encrypt certificate, renewed by certbot; the bare IP redirects here) |
+| Server | Oracle Cloud free VM.Standard.E2.1.Micro, ap-mumbai-1, IP 92.4.83.167, Ubuntu 24.04, **1 GB RAM** plus 4 GB swap |
+| Login | user `ubuntu`, the PuTTY key above |
+| Everything lives in | `/var/www/html/HRMS` (code, `public/` = the web files nginx serves, `.previous/` = the release before, for rollback) |
+| Settings | `/etc/hrms/hrms.env` (root only). Database `hrms` (use `sudo -u postgres psql hrms`) |
+| Services | `nginx`, `postgresql`, `hrms-api`, `hrms-worker`, `hrms-keycloak` (Keycloak 26.8.2 in Docker, at `/kc`), `clamav-daemon` |
+| First passwords | `/root/hrms-initial-passwords.txt` and `/root/hrms-test-passwords.txt` (root only) |
+
+Connect from Git Bash:
+
+```bash
+PL="/c/Program Files/PuTTY/plink.exe"
+K="D:/Oracle server/ssh-key-2026-11-03.key"
+H="SHA256:iBOHtAN/noGmtnuD8ZsuBbPuY96CMcCP5LAwnsEy5MM"
+"$PL" -batch -i "$K" -hostkey "$H" ubuntu@92.4.83.167 "cat /var/www/html/HRMS/RELEASE; systemctl is-active hrms-api hrms-worker nginx hrms-keycloak"
+```
+
+`RELEASE` on the server names the commit that is live and says whether uncommitted changes were included.
+
+### Nightly jobs (India time)
+
+| Job | When | What |
+|---|---|---|
+| `hrms-backup.timer` | about 07:00 (01:30 server time; the server runs on UTC) | both databases, uploaded files and `/etc/hrms` to `/var/backups/hrms`, kept 14 days |
+| `hrms-virus-signatures.timer` | about 02:30 | ClamAV signature update; the scanner reloads about an hour later, about 5 minutes (moved off the daytime in release 22; `clamav-freshclam` is disabled on purpose) |
+| `certbot.timer` | twice a day | certificate renewal |
+
+### Things to know about this small server
+
+- After a server restart, the site is back in about 3 minutes, but **sign-in and the API take about 10 minutes**, because Keycloak
+  starts slowly. The API waits up to 10 minutes for it (release 23).
+- A Keycloak restart takes about 5 minutes.
+- Any change to the sign-in setup must be followed by `deploy/scripts/verify-sign-in.mjs`.
+
+---
+
+## 4. Release history
+
+| Release | Date | Commit | What changed |
+|---|---|---|---|
+| 1–16 | 9–19 Nov | up to `7ef0e06` | first deploy, then features, UI fixes and the code revamp (behaviour unchanged) |
+| 17 | 20 Nov | `15ab437` | UI redesign: home charts, profile header, step-by-step forms, dark theme, phone bottom bar |
+| 18 | 22 Nov | committed later as `e72f057` | whole web app moved to shadcn/ui, plus the accessibility pass |
+| 19 | 23 Nov | `abe51e8` | full shadcn look (zinc neutrals, red brand kept) |
+| 20 | 23 Nov | `abe51e8` + theme | sign-in page (Keycloak theme) in the same look |
+| 21 | 23 Nov | `67e061a` | FR-096: role scope always visible in the top bar (company name hides below 1180 px wide) |
+| 22 | 23 Nov | `64fec6d` | bug fixes: user-account screens get a longer time limit (Keycloak is slow), no false error logs after a timeout; virus-signature update moved to the night |
+| 23 | 23 Nov | `175c948` | API waits up to 10 minutes for sign-in after a restart; off-server backup script (waiting for setup) |
+
+Each release was checked before and after installing: tests, then on the server the services, `/ready`, the public pages, error log
+lines, and the live web files compared with the build file by file.
+
+---
+
+## 5. How to deploy a release
+
+Only when the owner says it in plain words, for example **"deploy release 24"** (see rule 8.2). The owner commits first.
+
+Run from Git Bash in `D:\HRMS`, with `PL`, `K`, `H` set as in section 3. Pick the next number for `N`.
+
+```bash
+# 1. Build the package on this computer (the 1 GB server can't build the web app itself)
+bash deploy/scripts/package-release.sh --with-web-build "$TMP/hrms-release-N.tgz"
+
+# 2. Copy it up and check it arrived intact (both hashes must match)
+"/c/Program Files/PuTTY/pscp.exe" -batch -i "$K" -hostkey "$H" "$TMP/hrms-release-N.tgz" ubuntu@92.4.83.167:/tmp/
+sha256sum "$TMP/hrms-release-N.tgz"
+"$PL" -batch -i "$K" -hostkey "$H" ubuntu@92.4.83.167 "sha256sum /tmp/hrms-release-N.tgz"
+
+# 3. Install it as a background job on the server (survives a dropped connection)
+"$PL" -batch -i "$K" -hostkey "$H" ubuntu@92.4.83.167 \
+  "sudo systemd-run --unit=hrms-install-rN --collect bash /var/www/html/HRMS/deploy/scripts/install-release.sh /tmp/hrms-release-N.tgz"
+
+# 4. Wait for it (poll script below), then check
+"$PL" -batch -i "$K" -hostkey "$H" ubuntu@92.4.83.167 'cat /var/www/html/HRMS/RELEASE; cat /var/www/html/HRMS/.previous/RELEASE;
+  systemctl is-active hrms-api hrms-worker nginx hrms-keycloak; curl -s -o /dev/null -w "ready %{http_code}\n" http://127.0.0.1:3000/ready'
+curl -s -o /dev/null -w "%{http_code}\n" https://hrstop.duckdns.org/
+curl -s -o /dev/null -w "%{http_code}\n" https://hrstop.duckdns.org/kc/realms/hrms/.well-known/openid-configuration
+```
+
+During the install, "Failed to connect to 127.0.0.1 port 3000" lines in its log are normal: that's the script waiting for the API.
+
+After installing:
+
+- **If `deploy/` files changed** (systemd units, nginx, Keycloak settings), run `setup-server.sh` again. See `deploy/README.md`
+  "Updating".
+- **If the release adds permissions to a role's defaults**, run the duty refresh: the dry run first, then apply. See
+  `deploy/README.md` "Updating".
+- **If the Keycloak theme changed**, rebuild the image and restart Keycloak:
+
+  ```bash
+  docker build -q --build-arg KEYCLOAK_IMAGE=quay.io/keycloak/keycloak:26.8.2 -t hrms/keycloak:26.8.2 /var/www/html/HRMS/deploy/keycloak
+  systemctl restart hrms-keycloak
+  ```
+
+**Rollback** to the release before, only if the last one added no migration: see `deploy/README.md` "Updating".
+
+### Helper scripts
+
+Earlier sessions kept these in a temporary folder that won't exist on a new computer. Save them anywhere outside the repo.
+
+`poll-install.sh N` waits for the install job, then prints its last log lines:
+
+```bash
+#!/usr/bin/env bash
+PL="/c/Program Files/PuTTY/plink.exe"; K="D:\\Oracle server\\ssh-key-2026-11-03.key"
+H="SHA256:iBOHtAN/noGmtnuD8ZsuBbPuY96CMcCP5LAwnsEy5MM"; U="hrms-install-r$1"
+for i in $(seq 1 80); do
+  s="$("$PL" -batch -i "$K" -hostkey "$H" ubuntu@92.4.83.167 "systemctl is-active $U 2>/dev/null" 2>/dev/null | tr -d '\r')"
+  case "$s" in active|activating|reloading) sleep 30 ;; *) break ;; esac
+done
+echo "unit state: ${s:-gone}"
+"$PL" -batch -i "$K" -hostkey "$H" ubuntu@92.4.83.167 "sudo journalctl -u $U --no-pager -n 25 -o cat"
+```
+
+`live-match.mjs` checks that the live site serves exactly the files you built. Extract `apps/web/dist` from the release package,
+then run `node live-match.mjs <that dist folder> https://hrstop.duckdns.org`. Every line should say `same`.
+
+```js
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { createHash } from 'node:crypto';
+const [dist, origin] = process.argv.slice(2);
+const files = [];
+const walk = (d) => readdirSync(d).forEach((n) => (statSync(join(d, n)).isDirectory() ? walk(join(d, n)) : files.push(join(d, n))));
+walk(dist);
+const sha = (buf) => createHash('sha256').update(buf).digest('hex');
+let same = 0, differ = 0;
+for (const f of files) {
+  const path = relative(dist, f).replaceAll('\\', '/');
+  const res = await fetch(`${origin}/${path}`);
+  const ok = res.status === 200 && sha(Buffer.from(await res.arrayBuffer())) === sha(readFileSync(f));
+  ok ? same++ : differ++;
+  console.log(`${ok ? 'same  ' : 'DIFFER'} ${res.status} ${path}`);
+}
+console.log(`${same} same, ${differ} different, of ${files.length}`);
+```
+
+---
+
+## 6. Next step waiting on the owner: off-server backups
+
+The code is live (release 23). The nightly backup sends an encrypted copy off the server once the setup file exists. Until then,
+backups stay only on the server's own disk.
+
+**Owner, in the Oracle Cloud console:**
+
+1. Create a private bucket `hrms-backups` in the same region (ap-mumbai-1).
+2. Add a lifecycle rule that deletes objects older than 90 days.
+3. Create a pre-authenticated request on the bucket: target "Bucket", "Permit object reads and writes", no listing, far expiry date.
+4. Save its URL in `D:\Oracle server\hrms-backup-upload-url.txt`. **Never paste the URL in chat**: it works like a password.
+5. Tell Claude **"set up the backups"**.
+
+**Claude then does this on the server:**
+
+1. Installs `age` and makes the key pair.
+2. Copies the private key to `D:\Oracle server\` and deletes it from the server.
+3. Writes `/etc/hrms/offsite-backup.env` (mode 0600). The URL is copied from the file without being shown.
+4. Runs one backup and checks that the log ends with "offsite copy … stored".
+5. Tests a restore into a scratch database, then drops it.
+6. Reminds the owner to keep a second copy of the private key.
+
+Full steps are in `deploy/README.md` "Backups".
+
+---
+
+## 7. Before go-live (all need the owner)
+
+| Item | Status |
+|---|---|
+| Off-server backups | code ready; waiting for the bucket and link file (section 6) |
+| Bigger server | 1 GB is slow (Keycloak about 7 minutes to start, scanner swapped out). README asks for 4 GB or more |
+| Email (SMTP) | off until account details are given (`deploy/README.md` "Email notifications") |
+| Statutory packs (tax, PF, ESIC, PT, Form 16) | drafts built and **switched off**; a CA must check each against the law, then a second person activates it |
+| Test accounts and dummy data | owner chose to clear them **just before go-live**, with a backup first. The records can't be deleted (audit), only deactivated |
+| Own domain | currently a free duckdns.org name |
+| Downtime alerts | none yet; an outside monitor on `https://hrstop.duckdns.org/health` |
+| User acceptance testing and a security review | not done |
+| Outside inputs | bank file format (FR-102), tax rule pack and Form 16 template, PT slabs and TDS challan, biometric export format: `docs/10_owner_decisions.md` section D |
+
+---
+
+## 8. Working rules (owner's standing instructions)
+
+### 8.1 Requirements and decisions
+
+1. The BRD v8.2 above is the only requirements source.
+2. On 6 Nov 2026 the owner delegated open decisions, with safeguards. Amounts, rates and limits are dated settings HR can change,
+   never hard-coded. Statutory packs stay **inactive** until an authorised person activates them. Decisions made this way are
+   recorded as "decided under owner delegation" and are never presented as owner-approved.
+3. Synthetic data only. Never real employee data.
+4. The owner wants code a person can read: long class lists go in a named constant with a comment, no selector tricks in class names,
+   comments explain *why*, clear names, files of 800 lines or fewer.
+5. UI: full shadcn/ui with the red HRMS brand kept. Native form fields (tests depend on them). Stay on React 18. When the owner asks
+   for a UI change, make it visible, not only structural.
+
+### 8.2 Git and the live server
+
+1. **Claude never commits or pushes.** The owner does.
+2. **Deploys and live-server changes need the owner's explicit words**, such as "deploy release 24". "Please continue" or "ok" alone is not
+   approval. Answers to Claude's multiple-choice questions count.
+3. No secrets in commands, logs or chat. Never pass a password as a command argument (one leaked through sudo's log once and had to
+   be rotated). Never show private key contents; refer to the file path only.
+4. Don't sign in to the live demo or test accounts.
+5. Change code in the repository and release it. Never edit files on the server.
+
+### 8.3 Editing on Windows
+
+1. Use Claude's Edit and Write tools for code. Don't edit TypeScript or SQL through `sed`, `node -e` or PowerShell: backticks, `$` and
+   non-ASCII characters (—, ←, ·) get mangled.
+2. Never "fix" line endings of a migration. Git Bash `grep $'\r'` gives false alarms; count with `tr -cd '\r' < file | wc -c`.
+3. Don't start servers on ports 3000 or 5173 on the owner's computer, and never touch its `.dev-pg` folder (the local database).
+4. After stopping a background command, check for leftover `node.exe` processes by command line.
+
+### 8.4 Running work
+
+1. Run 2–3 builder agents at a time, 4 at most. Run full test suites one at a time: with low free memory several suites at once stall
+   the machine.
+2. After any cut-off, run the full API and web suites before new work. A cut-off can leave code that type-checks but fails.
+3. Give the owner short, plain status updates.
+
+### 8.5 Sign-in and permissions
+
+1. Keycloak 26.8 refuses service-account tokens on its admin API. The User accounts screen uses the master-realm login
+   `hrms-user-admin`, set by `deploy/keycloak/configure-user-admin.sh`. Don't retry the service-account design.
+2. A release that adds default duties needs the duty refresh afterwards (section 5) until a third administrator exists.
+
+---
+
+## 9. Keeping this file current
+
+After each release or decision, update sections 1, 4, 6 and 7 and the date at the top.
