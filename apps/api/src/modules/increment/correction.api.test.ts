@@ -463,27 +463,30 @@ describe('correcting an applied increment', () => {
       expect(r.earnings).toBeNull();
     });
 
-    it('never reaches a processed period; a run calculated before it stays reproducible', async () => {
+    // I-95: the difference of a correction applied over processed payroll is an arrears case; that path is proved in
+    // payroll-adjustments/increment-into-processed-payroll.api.test.ts.
+    it('FR-092, BR-038, DF15: a correction from the date of a processed change applies without touching the run; a later date is refused', async () => {
       const p = await payee();
+      const basic = (amount: string) => [{ componentCode: 'CR_BASIC', amount, basis: 'MONTHLY' }];
       const first = await raise(p.id, '2026-05-16', '62000', [{ componentCode: 'CR_BASIC', amount: '62000', basis: 'MONTHLY' }]);
 
-      // A proposal made before the run is processed is stopped at its decision, and the task stays open.
-      expect((await correct(hr2, first.id, { effectiveDate: '2026-05-16', proposedAmount: '46500', proposedCounterpart: '558000' })).statusCode).toBe(201);
+      // Proposed before the run is processed and decided after it: the decision checks again, and the date still holds.
+      expect((await correct(hr2, first.id, { effectiveDate: '2026-05-16', proposedAmount: '46500', proposedCounterpart: '558000', components: basic('46500') })).statusCode).toBe(201);
       const waiting = (await taskFor(hr1, p.id))!.taskId;
       const run = await approvedRun('2026-05', p.departmentId);
       await processRun(h, processor, run.id);
       const before = await record(h, processor, run.id, p.id);
 
-      const refused = await decide(hr1, waiting, 'APPROVE');
-      expect([refused.statusCode, refused.json().error, refused.json().details]).toEqual([409, 'PAYROLL_PROCESSED', { processedThrough: '2026-05-31' }]);
-      expect((await decide(hr1, waiting, 'REJECT')).json().state).toBe('REJECTED');
-
-      for (const effectiveDate of ['2026-05-16', '2026-05-20', '2026-05-31']) {
+      // A later date would give processed days back to the earlier salary, which an arrears case cannot value.
+      for (const effectiveDate of ['2026-05-20', '2026-05-31', '2026-07-01']) {
         const res = await correct(hr2, first.id, { effectiveDate, proposedAmount: '46500', proposedCounterpart: '558000' });
-        expect([res.statusCode, res.json().error], effectiveDate).toEqual([409, 'PAYROLL_PROCESSED']);
+        expect([res.statusCode, res.json().error, res.json().details], effectiveDate).toEqual([409, 'PAYROLL_PROCESSED', { processedThrough: '2026-05-31' }]);
       }
-      // A later date touches the salary from May 16 too: the original record is in force through the processed month.
-      expect((await correct(hr2, first.id, { effectiveDate: '2026-07-01', proposedAmount: '46500', proposedCounterpart: '558000' })).json().error).toBe('PAYROLL_PROCESSED');
+      expect((await decide(hr1, waiting, 'APPROVE')).json().state).toBe('APPLIED');
+      expect((await latest(p.id)).afterAmount).toBe('46500.0000');
+      // The correction itself is corrected by the same rule.
+      const later = await correct(hr2, (await latest(p.id)).id, { effectiveDate: '2026-06-01', proposedAmount: '50000', proposedCounterpart: '600000' });
+      expect([later.statusCode, later.json().error]).toEqual([409, 'PAYROLL_PROCESSED']);
 
       const after = await record(h, processor, run.id, p.id);
       expect(after.segments).toEqual(before.segments);

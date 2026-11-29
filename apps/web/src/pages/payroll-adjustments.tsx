@@ -13,10 +13,10 @@ import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Textarea } from '@/components/ui/textarea';
-import { api, formatAmount, formatDate, idempotencyKey } from '../api';
+import { api, ApiError, formatAmount, formatDate, idempotencyKey } from '../api';
 import type { ScreenRoute } from '../screens';
 import { useSession } from '../session';
-import { Empty, ErrorNote, Section, StateBadge } from '../ui';
+import { Empty, ErrorNote, Notice, Section, StateBadge } from '../ui';
 
 const ADJ_READ = 'payroll_adjustment.read.amount';
 const ADJ_PROPOSE = 'payroll_adjustment.propose.amount';
@@ -81,7 +81,38 @@ function CaseCard(props: ComponentPropsWithoutRef<'div'>) {
   return <div className="card rounded-xl border border-border bg-card px-5 py-4 shadow-xs not-last:mb-3" {...props} />;
 }
 
-function DecisionButtons({ url, canApprove, name, onDone, approveNote }: { url: string; canApprove: boolean; name: string; onDone: () => void; approveNote?: string }) {
+/** I-95: arrears refusals said in plain words; any other refusal is shown as the server sent it. The code stays for support. */
+const ARREARS_REFUSALS: Readonly<Record<string, string>> = {
+  SALARY_COMPONENTS_MISSING:
+    'A salary revision this case compares has no monthly salary components, so its pay cannot be worked out. Set its components in payroll, then raise or approve the case again.',
+  REVALUATION_REQUIRED:
+    'What the employee was already given for these days changed after this case was raised: another case was approved, or a later salary revision shortened this one. Return the case, then raise it again so it is calculated now.',
+};
+
+/** A refusal in plain words when this screen knows its code, otherwise the server's own message. */
+function RefusalNote({ error, plainWords }: { error: unknown; plainWords?: Readonly<Record<string, string>> | undefined }) {
+  if (error instanceof ApiError) {
+    const text = plainWords?.[error.code];
+    if (text) return <Notice notice={{ text: `${text} (${error.code})`, ok: false }} />;
+  }
+  return <ErrorNote error={error} />;
+}
+
+function DecisionButtons({
+  url,
+  canApprove,
+  name,
+  onDone,
+  approveNote,
+  refusals,
+}: {
+  url: string;
+  canApprove: boolean;
+  name: string;
+  onDone: () => void;
+  approveNote?: string;
+  refusals?: Readonly<Record<string, string>>;
+}) {
   const [reason, setReason] = useState('');
   const decide = useMutation({
     mutationFn: (decision: 'APPROVE' | 'RETURN' | 'REJECT') => api(url, { body: { decision, idempotencyKey: idempotencyKey('payroll-case'), ...(reason.trim() ? { reason: reason.trim() } : {}) } }),
@@ -94,7 +125,7 @@ function DecisionButtons({ url, canApprove, name, onDone, approveNote }: { url: 
         <Textarea rows={2} maxLength={1000} value={reason} onChange={(e) => setReason(e.target.value)} />
       </FormField>
       {approveNote && <Hint>{approveNote}</Hint>}
-      <ErrorNote error={decide.error} />
+      <RefusalNote error={decide.error} plainWords={refusals} />
       <ButtonRow>
         {canApprove && (
           <Button type="button" onClick={() => decide.mutate('APPROVE')} disabled={decide.isPending}>
@@ -337,7 +368,7 @@ function ArrearsForm({ candidate, onDone }: { candidate: ArrearsCandidate; onDon
         Reason
         <Textarea rows={2} maxLength={2000} value={reason} onChange={(e) => setReason(e.target.value)} />
       </FormField>
-      <ErrorNote error={propose.error} />
+      <RefusalNote error={propose.error} plainWords={ARREARS_REFUSALS} />
       <ButtonRow>
         <Button type="submit" disabled={propose.isPending || !reason.trim()}>
           Raise the case
@@ -366,7 +397,13 @@ function ArrearsQueue() {
             ))}
           </ul>
           <p>{c.reason}</p>
-          <DecisionButtons url={`/v1/payroll/arrears-tasks/${encodeURIComponent(taskId)}/decision`} canApprove name={`the arrears of ${c.employeeCode}`} onDone={() => void qc.invalidateQueries({ queryKey: ['arrears-tasks'] })} />
+          <DecisionButtons
+            url={`/v1/payroll/arrears-tasks/${encodeURIComponent(taskId)}/decision`}
+            canApprove
+            name={`the arrears of ${c.employeeCode}`}
+            onDone={() => void qc.invalidateQueries({ queryKey: ['arrears-tasks'] })}
+            refusals={ARREARS_REFUSALS}
+          />
         </CaseCard>
       ))}
     </Section>

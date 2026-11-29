@@ -4,7 +4,8 @@
 //
 // Reviewer selection (DF03): DIRECT_MANAGER resolves the owner's current direct manager to their user;
 // when that manager is missing, has no user, lacks the step permission, or is the owner, selection falls
-// back to the company's explicit fallback list for the kind. No eligible reviewer blocks submission with a
+// back to the company's explicit fallback list for the kind, its entries valid on the routing date (FR-003; I-98).
+// No eligible reviewer blocks submission with a
 // repairable routing error; nothing is ever auto-approved. Sequential steps; one decision per step.
 //
 // A changed reporting line or scope (C4 "Changed organisation or manager"): a task never moves by itself. It stays with
@@ -183,12 +184,20 @@ async function directManagerUser(tx: Queryable, companyId: string, ownerEmployee
   return row?.user_id ?? null;
 }
 
+/**
+ * SQL: fallback list entry `f` is on its kind's list on the company business date `day` (FR-003 "reviewer assignments with start/end
+ * dates", "resolve to the valid manager for the configured routing date"; BR-005; docs/03 I-98; 0321): listed (active) and within its
+ * period, start inclusive and end exclusive, as manager assignments are.
+ */
+export const fallbackEntryValid = (f: string, day: string) => `(${f}.active and ${f}.effective_from <= ${day} and (${f}.effective_to is null or ${f}.effective_to > ${day}))`;
+
 async function fallbackUser(tx: Queryable, companyId: string, kind: string, permissionId: string, ownerEmployeeId: string | null, exclude: readonly string[]) {
   const candidates = (
     await tx.query<{ user_id: string }>(
-      `select user_id from workflow_fallback_reviewer
-        where company_id = $1 and kind = (select coalesce(routing_kind, kind) from transaction_kind where kind = $2) and active
-        order by priority, user_id`,
+      `select f.user_id from workflow_fallback_reviewer f
+        where f.company_id = $1 and f.kind = (select coalesce(routing_kind, kind) from transaction_kind where kind = $2)
+          and ${fallbackEntryValid('f', 'hrms_business_date($1, now())')}
+        order by f.priority, f.user_id`,
       [companyId, kind],
     )
   ).rows;
@@ -403,7 +412,7 @@ export async function ownersWithoutEligibleReviewer(tx: Queryable, companyId: st
             join role_permission rp on rp.company_id = ra.company_id and rp.role_id = ra.role_id and rp.permission_id = $4 and rp.effect = 'ALLOW'
             join role_assignment_permission rap on rap.company_id = ra.company_id and rap.role_assignment_id = ra.id and rap.permission_id = $4 and rap.active
                                                and rap.effective_from <= now() and (rap.effective_to is null or rap.effective_to > now())
-           where w.company_id = $1 and w.active
+           where w.company_id = $1 and ${fallbackEntryValid('w', 'd.day')}
              and w.kind = (select coalesce(routing_kind, kind) from transaction_kind where kind = $2)
              and ${scopeCovers('$1', 'o.emp')}
              and not exists (select 1 from user_employee_link l where l.company_id = $1 and l.user_id = w.user_id and l.employee_id = o.emp))`,

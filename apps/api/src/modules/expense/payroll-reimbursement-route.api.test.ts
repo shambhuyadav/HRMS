@@ -1,16 +1,21 @@
 // BR-024 expense payment uniqueness against the payroll route (docs/03 I-48 item 17, I-81 item 8; decided under owner delegation,
 // 6 Nov 2026): an approved claim has one obligation and one route, the direct payment; payroll does not pay expense claims (DF07
 // Wave 1). A payroll REIMBURSEMENT input entered for the employee since the claim was submitted could be the same money, so a direct
-// payment waits for the preparer's recorded review. Synthetic INR amounts and data only.
+// payment waits for the preparer's recorded review. The reverse order, a payroll reimbursement entered after the direct payment, is not
+// flagged (docs/03 I-94 item 3: the data holds no link that would make it meaningful); what holds there is BR-024's own rule, that the
+// paid claim keeps its one obligation whatever payroll records. Synthetic INR amounts and data only.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uniq } from '../../../../../db/tests/fixtures.js';
 import { type Company, type Harness, startHarness, type TestActor } from '../../test/harness.js';
 import type { PermissionKey } from '../access/baseline.js';
-import { calendar, CONFIG, head, months, ok, PREPARE as PAYROLL_PREPARE } from '../payroll/payroll.fixtures.js';
+import { calendar, CONFIG, head, INPUT_APPROVE, months, ok, PREPARE as PAYROLL_PREPARE, reviewers } from '../payroll/payroll.fixtures.js';
 import { isModuleActive } from '../registry.js';
+import { releaseNaming } from './payment.fixtures.js';
 
 const DECIDE: PermissionKey[] = ['expense.read.operational', 'expense.manager_decide.operational', 'expense.finance_decide.operational', 'expense.high_value_decide.operational'];
 const PAY: PermissionKey[] = ['expense.read.operational', 'payment.read.operational', 'payment.prepare.operational'];
+/** The independent releaser, who is also named to record the outcome (DF07). */
+const RELEASE: PermissionKey[] = ['expense.read.operational', 'payment.read.operational', 'payment.release.operational', 'payment.confirm_outcome.operational'];
 
 describe.runIf(isModuleActive('payroll'))('BR-024 one route for an approved claim (I-81 item 8)', () => {
   let h: Harness;
@@ -18,7 +23,9 @@ describe.runIf(isModuleActive('payroll'))('BR-024 one route for an approved clai
   let hr: TestActor;
   let approver: TestActor;
   let preparer: TestActor;
+  let releaser: TestActor;
   let payrollPreparer: TestActor;
+  let inputApprover: TestActor;
   let manager: TestActor;
   let employee: TestActor;
   let employeeId: string;
@@ -67,10 +74,13 @@ describe.runIf(isModuleActive('payroll'))('BR-024 one route for an approved clai
     hr = await h.actor(A, 'HR_ADMINISTRATOR');
     approver = await h.actor(A, 'HR_ADMINISTRATOR', { extra: DECIDE });
     preparer = await h.actor(A, 'HR_ADMINISTRATOR', { extra: PAY });
+    releaser = await h.actor(A, 'HR_ADMINISTRATOR', { extra: RELEASE });
     payrollPreparer = await h.actor(A, 'HR_ADMINISTRATOR', { extra: PAYROLL_PREPARE });
+    inputApprover = await h.actor(A, 'HR_ADMINISTRATOR', { extra: INPUT_APPROVE });
     const configA = await h.actor(A, 'HR_ADMINISTRATOR', { extra: CONFIG });
     const configB = await h.actor(A, 'HR_ADMINISTRATOR', { extra: CONFIG });
     await h.db.query(`insert into workflow_fallback_reviewer (company_id, kind, user_id, priority, active) values ($1, 'expense_claim', $2, 1, true)`, [A.id, approver.user]);
+    await reviewers(h, hr, 'payroll_input_batch', [inputApprover]);
     const newPerson = async () => {
       const e = (await h.call(hr, 'POST', '/v1/employees', h.newEmployeeBody(A))).json();
       await h.setStatus(A, e.id, 'ACTIVE_CONFIRMED');
@@ -131,5 +141,31 @@ describe.runIf(isModuleActive('payroll'))('BR-024 one route for an approved clai
     await ok(await h.call(payrollPreparer, 'POST', `/v1/payroll/input-batches/${input.batchId}/cancel`, { reason: 'Entered in error (synthetic)', expectedVersion: b.version }));
     const res = await pay(claim, '80');
     expect(res.statusCode, res.body).toBe(201);
+  });
+
+  it('BR-024 a payroll reimbursement approved after the claim was paid directly creates no second entitlement for the claim (I-94 item 3)', async () => {
+    const claim = await approvedClaim('310');
+    const prepared = await pay(claim, '310');
+    expect(prepared.statusCode, prepared.body).toBe(201);
+    const instructionId = prepared.json().instructionId as string;
+    await ok(await h.call(preparer, 'POST', `/v1/expense/payments/${instructionId}/ready`));
+    await ok(await releaseNaming(h, releaser, instructionId));
+    await ok(await h.call(releaser, 'POST', `/v1/expense/payments/${instructionId}/outcome`, { outcome: 'CONFIRMED', evidenceKey: uniq('br024-bank-') }));
+    const paid = await view(preparer, claim);
+    expect([paid.paymentState, paid.payment]).toEqual(['PAID', expect.objectContaining({ approvedAmount: '310.0000', netPaid: '310.0000', outstanding: '0.0000' })]);
+
+    // The same amount then goes through payroll as a reimbursement, entered, submitted and approved.
+    const input = await payrollInput('BR_TRAVEL_REIMB', '310.00');
+    const batch = await ok<{ version: number }>(await h.call(payrollPreparer, 'GET', `/v1/payroll/input-batches/${input.batchId}`));
+    await ok(await h.call(payrollPreparer, 'POST', `/v1/payroll/input-batches/${input.batchId}/submit`, { expectedVersion: batch.version }));
+    const task = ((await h.call(inputApprover, 'GET', '/v1/payroll/input-batches/tasks/mine')).json().items as { taskId: string; batch: { id: string } | null }[]).find((t) => t.batch?.id === input.batchId)!;
+    expect(await ok(await h.call(inputApprover, 'POST', `/v1/payroll/input-tasks/${task.taskId}/decision`, { decision: 'APPROVE', idempotencyKey: uniq('br024-input-') }))).toMatchObject({ state: 'APPROVED' });
+
+    // The claim keeps its one obligation, paid once; nothing reopens it for another direct payment.
+    const after = await view(preparer, claim);
+    expect([after.paymentState, after.payment]).toEqual([paid.paymentState, paid.payment]);
+    expect(await h.one<{ n: number }>(`select count(*)::int as n from expense_obligation where claim_id = $1`, [claim])).toEqual({ n: 1 });
+    const again = await pay(claim, '1');
+    expect([again.statusCode, again.json().error]).toEqual([422, 'EXCEEDS_OUTSTANDING']);
   });
 });

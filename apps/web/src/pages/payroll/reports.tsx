@@ -16,6 +16,7 @@ import { api, ApiError, download, formatDate, formatMonth, readable, retryTransi
 import { isReportRefusal } from '../../report-failures';
 import { useSession } from '../../session';
 import { Badge, Empty, Section } from '../../ui';
+import { MAPPING_READ } from '../payroll-extras/shared';
 import { ACT_REFUSALS, Problem } from './problems';
 import { ComponentTable } from './run-detail';
 import {
@@ -85,6 +86,8 @@ interface StatutoryRow {
   code: string;
   sourceLabel: string;
   status: string;
+  /** What an AVAILABLE output is: WORKING_REGISTER, WORKING_DATA or PAYSLIP_ARCHIVE. */
+  format?: string;
   needs: string[];
 }
 
@@ -574,24 +577,107 @@ function StatutoryRegisters({ runId }: { runId: string }) {
   );
 }
 
+/** The run's salary journal voucher as GET /v1/payroll-outputs/runs/:id/journal returns it (payroll-extras/jv.ts salaryJv). */
+interface JournalVoucher {
+  status: string;
+  reason: string | null;
+  periodCode: string;
+  voucherDate: string;
+  currencyCode: string;
+  mappingRevision: number | null;
+  missing: { componentCode: string; problem: string }[];
+  lines: { side: string; accountCode: string; accountName: string; costCentre: string; componentCode: string; narration: string; amount: string }[];
+  totals: { debit: string; credit: string; balanced: boolean } | null;
+}
+
+/** What a pay head of the run lacks in the GL mapping in force, as the voucher names it. */
+const JV_MISSING: Record<string, string> = { NO_ACCOUNT: 'no account', NO_PAYABLE_ACCOUNT: 'no liability account' };
+
+/** The page that keeps the GL mapping (payroll-extras/routes.ts), opened under the GL mapping read duty. */
+const SALARY_JV_PAGE = '/payroll/salary-jv';
+
+/**
+ * FR-038 JV (CL-097; gap fixes of 29 Nov 2026, docs/03 I-97 item 1): the run's salary journal voucher exactly as the server prepares it
+ * from the GL mapping in force, with its export (SALARY_JV). Until the mapping covers every head of the run it reads "Not configured" and
+ * names what is missing; the mapping itself is kept on the GL mapping and salary JV page. A run not approved yet has no voucher.
+ */
 function JournalReport({ runId }: { runId: string }) {
+  const { can } = useSession();
   const keys = useKeys();
-  const jv = useQuery({ queryKey: keys.journal(runId), queryFn: () => api<unknown>(`/v1/payroll-outputs/runs/${encodeURIComponent(runId)}/journal`), retry: retryTransient });
-  const notConfigured = jv.error instanceof ApiError && jv.error.code === 'NOT_CONFIGURED';
+  const jv = useQuery({ queryKey: keys.journal(runId), queryFn: () => api<JournalVoucher>(`/v1/payroll-outputs/runs/${encodeURIComponent(runId)}/journal`), retry: retryTransient });
+  const notApproved = jv.error instanceof ApiError && jv.error.code === 'RUN_NOT_APPROVED';
+  const v = jv.data;
   return (
     <Section title="Journal voucher">
       {jv.isPending && <Hint>Checking the journal voucher…</Hint>}
-      {notConfigured && (
+      {notApproved && <Hint>A journal voucher is prepared once the run is approved.</Hint>}
+      {jv.error && !notApproved && <Problem error={jv.error} act="journal" />}
+      {v?.status === 'NOT_CONFIGURED' && (
         <p>
-          <Badge tone="warn">Not configured</Badge> A journal voucher needs an approved chart-of-accounts mapping for the payroll heads. None is configured, so no voucher is produced.
+          <Badge tone="warn">Not configured</Badge>{' '}
+          {v.reason === 'NO_GL_MAPPING'
+            ? 'No GL mapping is in force for this period, so no voucher is produced.'
+            : `The GL mapping in force does not cover every pay head of the run: ${v.missing.map((m) => `${m.componentCode} (${label(JV_MISSING, m.problem)})`).join(', ')}.`}
         </p>
       )}
-      {jv.error && !notConfigured && <Problem error={jv.error} act="read" />}
+      {v?.status === 'READY' && v.totals && (
+        <>
+          <dl className="kv" aria-label="Journal voucher totals">
+            <Fact term="Voucher date">{formatDate(v.voucherDate)}</Fact>
+            <Fact term="GL mapping revision">{v.mappingRevision ?? '—'}</Fact>
+            <Fact term="Debits">{money(v.totals.debit, v.currencyCode)}</Fact>
+            <Fact term="Credits">{money(v.totals.credit, v.currencyCode)}</Fact>
+            <Fact term="Balanced">{v.totals.balanced ? <Badge tone="good">Yes: debits equal credits</Badge> : <Badge tone="bad">No: debits and credits differ; report this</Badge>}</Fact>
+          </dl>
+          <Table aria-label="Journal voucher lines">
+            <TableHeader>
+              <TableRow>
+                <TableHead scope="col">Account</TableHead>
+                <TableHead scope="col">Cost centre</TableHead>
+                <TableHead scope="col">Narration</TableHead>
+                <TableHead scope="col">Debit</TableHead>
+                <TableHead scope="col">Credit</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {v.lines.map((l, n) => (
+                <TableRow key={n}>
+                  <TableCell>{l.accountName ? `${l.accountCode} ${l.accountName}` : l.accountCode}</TableCell>
+                  <TableCell>{l.costCentre || '—'}</TableCell>
+                  <TableCell>{l.narration}</TableCell>
+                  <TableCell>{l.side === 'DEBIT' ? money(l.amount, v.currencyCode) : ''}</TableCell>
+                  <TableCell>{l.side === 'CREDIT' ? money(l.amount, v.currencyCode) : ''}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          <RunReportExport runId={runId} reportCode="SALARY_JV" name="journal voucher" />
+        </>
+      )}
+      {can(MAPPING_READ) && (
+        <p className="my-1">
+          The GL mapping is kept on the <Link to={SALARY_JV_PAGE}>GL mapping and salary JV</Link> page.
+        </p>
+      )}
     </Section>
   );
 }
 
-const OUTPUT_STATUS: Record<string, string> = { NOT_CONFIGURED: 'Not configured', AVAILABLE: 'Working register' };
+/**
+ * The state of a statutory output in words: an available one by what it is (its format: a run's working register, working data or the
+ * payslip archive), anything else by its status.
+ */
+const OUTPUT_STATE: Record<string, string> = {
+  NOT_CONFIGURED: 'Not configured',
+  WORKING_REGISTER: 'Working register',
+  WORKING_DATA: 'Working data',
+  PAYSLIP_ARCHIVE: 'Payslip archive',
+};
+
+function outputState(o: StatutoryRow): string {
+  if (o.status === 'AVAILABLE' && o.format) return label(OUTPUT_STATE, o.format);
+  return label(OUTPUT_STATE, o.status);
+}
 
 export function StatutoryScreen() {
   const { can } = useSession();
@@ -607,7 +693,7 @@ export function StatutoryScreen() {
   return (
     <Section title="Statutory outputs">
       <Hint>
-        Each statutory register, certificate and return needs an activated rule pack and the payroll owner’s period template. While a PF, ESIC, professional tax or labour welfare fund pack is active, its register is a working register on each run’s reports page: what the calculation recorded, not a filing. Filing formats and the other outputs are not produced until the template and an approved sample exist; the source labels are kept as written until the owner confirms them.
+        Each statutory register, certificate and return needs an activated rule pack and the payroll owner’s period template. While a PF, ESIC, professional tax or labour welfare fund pack is active, its register is a working register on each run’s reports page: what the calculation recorded, not a filing. While the income tax pack is active, Form 16 Part B (in the tax declaration review) and Form 24Q (the TDS register below) are working data, not the certificate or the return. The EDOC export is an archive of the issued payslips. Filing formats, certificates and returns are not produced until the template and an approved sample exist; the source labels are kept as written until the owner confirms them.
       </Hint>
       {outputs.isPending && <LoadingLine>Loading statutory outputs…</LoadingLine>}
       {outputs.error && <Problem error={outputs.error} act="read" />}
@@ -627,9 +713,9 @@ export function StatutoryScreen() {
                 <TableCell>{o.sourceLabel}</TableCell>
                 <TableCell>{o.code}</TableCell>
                 <TableCell>
-                  <Badge tone={o.status === 'AVAILABLE' ? 'good' : 'warn'}>{label(OUTPUT_STATUS, o.status)}</Badge>
+                  <Badge tone={o.status === 'AVAILABLE' ? 'good' : 'warn'}>{outputState(o)}</Badge>
                 </TableCell>
-                <TableCell>{o.needs.join('; ')}</TableCell>
+                <TableCell>{o.needs.length > 0 ? o.needs.join('; ') : '—'}</TableCell>
               </TableRow>
             ))}
           </TableBody>

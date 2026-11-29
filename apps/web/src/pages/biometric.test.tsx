@@ -202,6 +202,34 @@ describe('field mapping', () => {
     expect(results.textContent).toContain('E-1 · 2026-03-02T03:30:00Z · IN');
     expect(results.textContent).toContain('Refused: INVALID_TIMESTAMP');
   });
+
+  // BR-035; DF09; DF13 (docs/03 I-96 item 3): approval and activation need a passing preview of the same revision.
+  it('BR-035: says where each revision’s preview stands, and a preview reloads the revisions so the new state shows', async () => {
+    const calls = world({
+      'GET /v1/biometric/profiles/p-1/mappings': [200, { items: [REVISIONS[0], { ...REVISIONS[1], previewPassed: true }] }],
+      'POST /v1/biometric/mappings/m-2/preview': [200, { passed: true, results: [{ ok: true, value: { employeeKey: 'E-1', direction: 'IN', instant: { kind: 'ISO', value: '2026-03-02T03:30:00Z' } } }] }],
+    });
+    await choose();
+    await screen.findByRole('heading', { name: 'Revision 3' });
+    expect(screen.getByText('No passing latest preview: this revision cannot be approved until a preview of it passes.')).toBeTruthy();
+    expect(screen.getByText('Latest preview passed.')).toBeTruthy();
+    const reads = () => calls.filter((c) => c.method === 'GET' && c.url === '/v1/biometric/profiles/p-1/mappings').length;
+    const before = reads();
+
+    click(screen.getByRole('button', { name: 'Preview revision 2' }));
+    const form = screen.getByRole('form', { name: 'Preview revision 2' });
+    pick('Sample records (a JSON list, at most 50)', '[{"emp":{"code":"E-1"}}]', form);
+    fireEvent.submit(form);
+    expect(await within(form).findByText('Preview passed: every sample mapped.')).toBeTruthy();
+    await waitFor(() => expect(reads()).toBeGreaterThan(before));
+  });
+
+  it('BR-035: an approval refused for want of a passing preview says what to do', async () => {
+    world({ 'POST /v1/biometric/mappings/m-2/approve': [422, { error: 'PREVIEW_REQUIRED', message: 'Server text for PREVIEW_REQUIRED' }] });
+    await choose();
+    click(await screen.findByRole('button', { name: 'Approve revision 2' }));
+    expect(await screen.findByText(/This needs a passing preview of the mapping revision first/)).toBeTruthy();
+  });
 });
 
 describe('employee mapping', () => {

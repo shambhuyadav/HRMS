@@ -4,10 +4,16 @@
 // time and an event is never notified twice by one rule. Every change is audited with its reason.
 //
 // What a change may not do (each needs an owner decision the BRD leaves open, so the revision keeps the previous
-// value): change the event, the channel (DF12: in-app only), the recipient selector or escalation timing (FR-061:
-// recipients and escalation times need owner approval), the retry ceiling, or the optional flag. New wording may use
-// only the placeholders already approved for the template (minimal personal data). A mandatory rule cannot be
-// switched off (FR-085: mandatory transaction alerts cannot be opted out unless the owner approves that policy).
+// value): change the event, the channel (DF12: in-app only), the recipient selector (FR-061: recipients need owner
+// approval), the retry ceiling, or the optional flag. New wording may use only the placeholders already approved for
+// the template (minimal personal data). A mandatory rule cannot be switched off (FR-085: mandatory transaction alerts
+// cannot be opted out unless the owner approves that policy).
+//
+// Reminder timing (FR-085 "configurable ... reminder timing"; FR-082; BR-031; docs/03 I-98, decided under owner delegation, 6 Nov 2026;
+// 0320) is part of the revision: the rule named after a reminder event carries when that reminder occurs (catalogue.ts ReminderTiming),
+// and a revision of that rule may change it, through the same independent publication as the wording, which is FR-061's approval of
+// escalation times. The other rules of the event follow it. A published change moves the reminders still to come; one already sent
+// keeps its occurrence key, so it is never sent again (reminders.ts).
 //
 // Email (0247) is not a change of a rule's channel: it is a separate EMAIL rule for the same event (proposeEmailRule), with its own
 // template limited to state placeholders and checked wording (email-content.ts). An EMAIL rule may be switched off again.
@@ -20,6 +26,7 @@ import type { Queryable } from '../../db/queryable.js';
 import { HttpError, notFound } from '../../http/errors.js';
 import { reassertAccess } from '../../http/guard.js';
 import type { AccessGrant } from '../access/authorize.js';
+import type { ReminderTiming } from './catalogue.js';
 import { DEFAULT_EMAIL_BODY, DEFAULT_EMAIL_SUBJECT, emailContentRefusal, emailPlaceholdersOf, unapprovedEmailPlaceholder } from './email-content.js';
 
 const PLACEHOLDER = /\{\{\s*([a-zA-Z][a-zA-Z0-9]*)\s*\}\}/g;
@@ -36,8 +43,90 @@ export interface RuleRevisionInput {
   active?: boolean | undefined;
   subjectTemplate?: string | null | undefined;
   bodyTemplate?: string | undefined;
+  /** I-98: only on a rule that carries this timing (APPROVAL_REMINDER, APPROVAL_ESCALATION). */
+  waitBusinessDays?: number | undefined;
+  /** I-98: only on CONFIRMATION_DUE; any order, a day named twice counts once. */
+  leadDays?: number[] | undefined;
+  /** I-98: only on CONFIRMATION_OVERDUE. */
+  overdueEveryDays?: number | undefined;
   reason: string;
 }
+
+/**
+ * Technical bounds of reminder timing (I-98; 0320 holds the same in the database): wide enough for any policy, never a business value.
+ * The values in force are the rule revisions'; DF03 and DF11 give only the starting ones (catalogue.ts REMINDER_TIMING_START).
+ */
+export const TIMING_LIMITS = {
+  waitBusinessDays: { min: 1, max: 30 },
+  leadDays: { min: 0, max: 365 },
+  leadDayCount: { min: 1, max: 10 },
+  overdueEveryDays: { min: 1, max: 30 },
+} as const;
+
+/** A rule revision's reminder timing as stored (0320); null where the rule carries none of that kind. */
+interface TimingColumns {
+  wait_business_days: number | null;
+  lead_days: number[] | null;
+  overdue_every_days: number | null;
+}
+
+type TimingField = keyof ReminderTiming;
+
+/** The timing a rule revision carries, if any: the database lets only the rule named after a timed event carry one, of its own kind. */
+function carriedTiming(r: TimingColumns): TimingField | null {
+  if (r.wait_business_days !== null) return 'waitBusinessDays';
+  if (r.lead_days !== null) return 'leadDays';
+  if (r.overdue_every_days !== null) return 'overdueEveryDays';
+  return null;
+}
+
+function refuseOutOfRange(field: string, value: number, limit: { min: number; max: number }) {
+  if (value < limit.min || value > limit.max) {
+    throw new HttpError(422, 'TIMING_OUT_OF_RANGE', `The reminder timing must be between ${limit.min} and ${limit.max}`, { field, min: limit.min, max: limit.max });
+  }
+}
+
+/** The timing of a new revision (I-98): what the change names, checked, else what the latest revision carries. */
+function nextTiming(latest: TimingColumns, input: RuleRevisionInput): TimingColumns {
+  const carried = carriedTiming(latest);
+  const named: TimingField[] = [];
+  if (input.waitBusinessDays !== undefined) named.push('waitBusinessDays');
+  if (input.leadDays !== undefined) named.push('leadDays');
+  if (input.overdueEveryDays !== undefined) named.push('overdueEveryDays');
+  for (const field of named) {
+    if (field !== carried) throw new HttpError(422, 'TIMING_NOT_APPLICABLE', 'This rule does not carry that reminder timing', { field, carried });
+  }
+
+  if (input.waitBusinessDays !== undefined) refuseOutOfRange('waitBusinessDays', input.waitBusinessDays, TIMING_LIMITS.waitBusinessDays);
+  if (input.overdueEveryDays !== undefined) refuseOutOfRange('overdueEveryDays', input.overdueEveryDays, TIMING_LIMITS.overdueEveryDays);
+  let leadDays = latest.lead_days;
+  if (input.leadDays !== undefined) {
+    // A set of days, stored largest first as the database requires (0320 hrms_reminder_lead_days_valid).
+    leadDays = [...new Set(input.leadDays)].sort((a, b) => b - a);
+    const count = TIMING_LIMITS.leadDayCount;
+    if (leadDays.length < count.min || leadDays.length > count.max) {
+      throw new HttpError(422, 'TIMING_OUT_OF_RANGE', `Name between ${count.min} and ${count.max} different days before the due date`, { field: 'leadDayCount', min: count.min, max: count.max });
+    }
+    for (const day of leadDays) refuseOutOfRange('leadDays', day, TIMING_LIMITS.leadDays);
+  }
+  return {
+    wait_business_days: input.waitBusinessDays ?? latest.wait_business_days,
+    lead_days: leadDays,
+    overdue_every_days: input.overdueEveryDays ?? latest.overdue_every_days,
+  };
+}
+
+function sameDays(a: number[] | null, b: number[] | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.length === b.length && a.every((day, i) => day === b[i]);
+}
+
+function timingChanged(before: TimingColumns, after: TimingColumns): boolean {
+  return before.wait_business_days !== after.wait_business_days || before.overdue_every_days !== after.overdue_every_days || !sameDays(before.lead_days, after.lead_days);
+}
+
+/** The timing as the API and the audit name it. */
+const timingOf = (t: TimingColumns) => ({ waitBusinessDays: t.wait_business_days, leadDays: t.lead_days, overdueEveryDays: t.overdue_every_days });
 
 /** Every revision of every rule in the company, with its template wording and whether it is in force. */
 export async function listRules(db: Queryable, grant: AccessGrant, code?: string) {
@@ -45,6 +134,7 @@ export async function listRules(db: Queryable, grant: AccessGrant, code?: string
     `select r.id, r.code, r.revision, r.event_type as "eventType", r.channel, r.recipient_selector as "recipientSelector",
             r.optional_event as "optionalEvent", r.active, r.effective_from as "effectiveFrom", r.effective_to as "effectiveTo",
             r.retry_ceiling as "retryCeiling", r.template_code as "templateCode", r.template_revision as "templateRevision",
+            r.wait_business_days as "waitBusinessDays", r.lead_days as "leadDays", r.overdue_every_days as "overdueEveryDays",
             t.subject_template as "subjectTemplate", t.body_template as "bodyTemplate", t.approved_placeholders as "approvedPlaceholders",
             r.proposal_reason as "proposalReason", r.decision_reason as "decisionReason",
             case when r.publication_state <> 'PUBLISHED' then r.publication_state
@@ -66,25 +156,27 @@ function unapprovedPlaceholder(text: string, approved: readonly string[]): strin
 
 export async function reviseRule(tx: Queryable, grant: AccessGrant, code: string, input: RuleRevisionInput) {
   const revisions = (
-    await tx.query<{
-      id: string;
-      revision: number;
-      event_type: string;
-      channel: string;
-      recipient_selector: string;
-      template_id: string;
-      template_code: string;
-      template_revision: number;
-      lead_minutes: number;
-      retry_ceiling: number;
-      optional_event: boolean;
-      active: boolean;
-      effective_from: Date;
-      effective_to: Date | null;
-      publication_state: string;
-    }>(
+    await tx.query<
+      TimingColumns & {
+        id: string;
+        revision: number;
+        event_type: string;
+        channel: string;
+        recipient_selector: string;
+        template_id: string;
+        template_code: string;
+        template_revision: number;
+        lead_minutes: number;
+        retry_ceiling: number;
+        optional_event: boolean;
+        active: boolean;
+        effective_from: Date;
+        effective_to: Date | null;
+        publication_state: string;
+      }
+    >(
       `select id, revision, event_type, channel, recipient_selector, template_id, template_code, template_revision, lead_minutes, retry_ceiling,
-              optional_event, active, effective_from, effective_to, publication_state
+              optional_event, active, effective_from, effective_to, publication_state, wait_business_days, lead_days, overdue_every_days
          from notification_rule where company_id = $1 and code = $2 order by revision desc for update`,
       [grant.companyId, code],
     )
@@ -109,6 +201,8 @@ export async function reviseRule(tx: Queryable, grant: AccessGrant, code: string
   // DF12 keeps mandatory notices in-app; an EMAIL rule (0247) is an extra channel the company chose, and may be switched off again
   // through the same independent approval, leaving the in-app notice as it was.
   if (!active && !latest.optional_event && latest.channel === 'IN_APP') throw new HttpError(422, 'MANDATORY_RULE', 'A mandatory notification rule cannot be switched off');
+  const reminderTiming = nextTiming(latest, input);
+  const retiming = timingChanged(latest, reminderTiming);
 
   const template = (
     await tx.query<{ language: string; subject_template: string | null; body_template: string; approved_placeholders: string[] }>(
@@ -122,7 +216,7 @@ export async function reviseRule(tx: Queryable, grant: AccessGrant, code: string
   if (rewording && subject === template.subject_template && body === template.body_template) {
     throw new HttpError(422, 'NO_CHANGE', 'The wording is unchanged');
   }
-  if (!rewording && active === latest.active) throw new HttpError(422, 'NO_CHANGE', 'The revision changes nothing');
+  if (!rewording && active === latest.active && !retiming) throw new HttpError(422, 'NO_CHANGE', 'The revision changes nothing');
   if (body.trim() === '') throw new HttpError(422, 'VALIDATION_FAILED', 'The message body cannot be blank');
   for (const text of [subject ?? '', body]) {
     const bad = latest.channel === 'EMAIL' ? unapprovedEmailPlaceholder(text, template.approved_placeholders) : unapprovedPlaceholder(text, template.approved_placeholders);
@@ -161,8 +255,9 @@ export async function reviseRule(tx: Queryable, grant: AccessGrant, code: string
   const rule = (
     await tx.query<{ id: string; revision: number; effective_from: Date }>(
       `insert into notification_rule (company_id, code, revision, event_type, channel, recipient_selector, template_code, template_revision, template_id,
-                                      lead_minutes, retry_ceiling, optional_event, effective_from, active, publication_state, proposal_reason, created_by, updated_by)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::timestamptz, $14, 'PROPOSED', $16, $15, $15)
+                                      lead_minutes, retry_ceiling, optional_event, effective_from, active, publication_state, proposal_reason,
+                                      wait_business_days, lead_days, overdue_every_days, created_by, updated_by)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::timestamptz, $14, 'PROPOSED', $16, $17, $18::smallint[], $19, $15, $15)
        returning id, revision, effective_from`,
       [
         grant.companyId,
@@ -181,6 +276,9 @@ export async function reviseRule(tx: Queryable, grant: AccessGrant, code: string
         active,
         grant.userId,
         input.reason.trim(),
+        reminderTiming.wait_business_days,
+        reminderTiming.lead_days,
+        reminderTiming.overdue_every_days,
       ],
     )
   ).rows[0]!;
@@ -192,11 +290,11 @@ export async function reviseRule(tx: Queryable, grant: AccessGrant, code: string
     actingAssignmentId: grant.assignmentId,
     action: 'REVISE',
     newVersion: 1,
-    before: { operational: { code, revision: latest.revision, active: latest.active, templateRevision: latest.template_revision } },
-    after: { operational: { code, revision: rule.revision, active, templateRevision, effectiveFrom: rule.effective_from.toISOString() } },
+    before: { operational: { code, revision: latest.revision, active: latest.active, templateRevision: latest.template_revision, ...timingOf(latest) } },
+    after: { operational: { code, revision: rule.revision, active, templateRevision, effectiveFrom: rule.effective_from.toISOString(), ...timingOf(reminderTiming) } },
     reason: input.reason,
   });
-  return { id: rule.id, code, revision: rule.revision, templateRevision, active, effectiveFrom: rule.effective_from.toISOString(), status: 'PROPOSED' as const };
+  return { id: rule.id, code, revision: rule.revision, templateRevision, active, ...timingOf(reminderTiming), effectiveFrom: rule.effective_from.toISOString(), status: 'PROPOSED' as const };
 }
 
 export interface EmailRuleInput {
@@ -331,11 +429,13 @@ export async function listRuleProposals(db: Queryable, grant: AccessGrant) {
     `select r.id, r.code, r.revision, r.version, r.event_type as "eventType", r.optional_event as "optionalEvent", r.active, r.effective_from as "effectiveFrom",
             r.proposal_reason as "proposalReason", r.created_by as "proposedBy", u.account_key as "proposedByAccountKey",
             t.subject_template as "subjectTemplate", t.body_template as "bodyTemplate",
-            cur.active as "currentActive", cur.subject_template as "currentSubjectTemplate", cur.body_template as "currentBodyTemplate"
+            r.wait_business_days as "waitBusinessDays", r.lead_days as "leadDays", r.overdue_every_days as "overdueEveryDays",
+            cur.active as "currentActive", cur.subject_template as "currentSubjectTemplate", cur.body_template as "currentBodyTemplate",
+            cur.wait_business_days as "currentWaitBusinessDays", cur.lead_days as "currentLeadDays", cur.overdue_every_days as "currentOverdueEveryDays"
        from notification_rule r
        join notification_template t on t.company_id = r.company_id and t.id = r.template_id
        left join user_account u on u.id = r.created_by
-       left join lateral (select p.active, pt.subject_template, pt.body_template
+       left join lateral (select p.active, pt.subject_template, pt.body_template, p.wait_business_days, p.lead_days, p.overdue_every_days
                             from notification_rule p join notification_template pt on pt.company_id = p.company_id and pt.id = p.template_id
                            where p.company_id = r.company_id and p.code = r.code and p.publication_state = 'PUBLISHED'
                            order by p.revision desc limit 1) cur on true

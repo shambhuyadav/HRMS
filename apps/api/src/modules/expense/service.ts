@@ -805,31 +805,26 @@ export async function listClaims(db: Queryable, grant: AccessGrant, employeeId: 
   return { items: rows.rows };
 }
 
+/** Who reads a claim at all (DF02): row scope over the claimant, then claimReadCondition. Anyone else finds nothing. */
+async function assertClaimReadable(db: Queryable, grant: AccessGrant, claimId: string, claimantId: string) {
+  if (!(await canAccessEmployee(db, grant, claimantId))) throw notFound();
+  if (!(await canReadClaim(db, grant, claimId))) throw notFound();
+}
+
 /**
- * One claim and its current revision's lines. `withReasons` says the caller's assignment holds the expense reason group
- * (DF02, DF06): the claimant's justification of a flagged line and the reviewer's clearance reason are then included
+ * One revision's lines, as getClaim and getEarlierRevisions show them. `withReasons` says the caller's assignment holds the expense
+ * reason group (DF02, DF06): the claimant's justification of a flagged line and the reviewer's clearance reason are then included
  * for a submitted revision. Never for the claimant, in any context: a clearance is a private decision note (DF06).
  */
-export async function getClaim(db: Queryable, grant: AccessGrant, claimId: string, withReasons = false) {
-  const claim = (
-    await db.query<{ id: string; employee_id: string; purpose: string; currency: string; state: string; payment_state: string; current_revision: number; version: number; predecessor_request_id: string | null }>(
-      `select c.id, c.employee_id, r.purpose, c.currency_code as currency, c.state, c.payment_state, c.current_revision, c.version,
-              ${predecessorRequestSql('expense_claim', 'c')} as predecessor_request_id
-         from expense_claim c join expense_revision r on r.company_id = c.company_id and r.claim_id = c.id and r.revision = c.current_revision
-        where c.company_id = $1 and c.id = $2`,
-      [grant.companyId, claimId],
-    )
-  ).rows[0];
-  if (!claim || !(await canAccessEmployee(db, grant, claim.employee_id))) throw notFound();
-  if (!(await canReadClaim(db, grant, claimId))) throw notFound();
+async function revisionLines(db: Queryable, grant: AccessGrant, claimId: string, claimantId: string, revision: number, withReasons: boolean) {
   const reasonColumns =
-    withReasons && grant.linkedEmployeeId !== claim.employee_id
+    withReasons && grant.linkedEmployeeId !== claimantId
       ? `, case when r.submitted_at is not null then l.exception_reason end as "exceptionReason",
            (select d.exception_reason from expense_line_decision d where d.company_id = l.company_id and d.line_id = l.id order by d.created_at desc limit 1) as "decisionReason"`
       : '';
   // The claimant correcting a returned claim keeps their own receipts by id (FR-074); nobody else names a receipt file.
   const ownerColumns =
-    grant.linkedEmployeeId === claim.employee_id
+    grant.linkedEmployeeId === claimantId
       ? `, (select er.attachment_id from expense_receipt er where er.company_id = l.company_id and er.line_id = l.id order by er.created_at limit 1) as "receiptId"`
       : '';
   const lines = await db.query(
@@ -849,17 +844,35 @@ export async function getClaim(db: Queryable, grant: AccessGrant, claimId: strin
        from expense_line l join expense_revision r on r.company_id = l.company_id and r.id = l.revision_id
        join expense_category c on c.company_id = l.company_id and c.id = l.category_id
       where l.company_id = $1 and r.claim_id = $2 and r.revision = $3 order by l.sequence`,
-    [grant.companyId, claimId, claim.current_revision],
+    [grant.companyId, claimId, revision],
   );
-  // Line 103, FR-072, FR-074: each submitted revision as it was reviewed, with the policy revision it was judged under. A
-  // purpose overwritten before revisions kept their own (0117) is null: not recorded.
-  const revisions = await db.query(
-    `select r.revision, r.purpose, r.submitted_at as "submittedAt", p.code as "policyCode", p.revision as "policyRevision",
+  return lines.rows;
+}
+
+/**
+ * Line 103, FR-072, FR-074: the summary of each submitted revision as it was reviewed, with the policy revision it was judged under. A
+ * purpose overwritten before revisions kept their own (0117) is null: not recorded.
+ */
+const SUBMITTED_REVISIONS = `select r.revision, r.purpose, r.submitted_at as "submittedAt", p.code as "policyCode", p.revision as "policyRevision",
             (select sum(l.claimed_amount) from expense_line l where l.company_id = r.company_id and l.revision_id = r.id)::numeric(19,2)::text as "claimedTotal"
        from expense_revision r join expense_policy p on p.company_id = r.company_id and p.id = r.policy_id
-      where r.company_id = $1 and r.claim_id = $2 and r.submitted_at is not null order by r.revision`,
-    [grant.companyId, claimId],
-  );
+      where r.company_id = $1 and r.claim_id = $2 and r.submitted_at is not null`;
+
+/** One claim and its current revision's lines; `withReasons` as for revisionLines. */
+export async function getClaim(db: Queryable, grant: AccessGrant, claimId: string, withReasons = false) {
+  const claim = (
+    await db.query<{ id: string; employee_id: string; purpose: string; currency: string; state: string; payment_state: string; current_revision: number; version: number; predecessor_request_id: string | null }>(
+      `select c.id, c.employee_id, r.purpose, c.currency_code as currency, c.state, c.payment_state, c.current_revision, c.version,
+              ${predecessorRequestSql('expense_claim', 'c')} as predecessor_request_id
+         from expense_claim c join expense_revision r on r.company_id = c.company_id and r.claim_id = c.id and r.revision = c.current_revision
+        where c.company_id = $1 and c.id = $2`,
+      [grant.companyId, claimId],
+    )
+  ).rows[0];
+  if (!claim) throw notFound();
+  await assertClaimReadable(db, grant, claimId, claim.employee_id);
+  const lines = await revisionLines(db, grant, claimId, claim.employee_id, claim.current_revision, withReasons);
+  const revisions = await db.query(`${SUBMITTED_REVISIONS} order by r.revision`, [grant.companyId, claimId]);
   const ledger = (
     await db.query<{ approved_amount: string; net_paid: string; pending: string; outstanding: string }>(
       `select approved_amount::text, net_paid::numeric(19,4)::text as net_paid, pending::numeric(19,4)::text as pending,
@@ -878,7 +891,7 @@ export async function getClaim(db: Queryable, grant: AccessGrant, claimId: strin
     revision: claim.current_revision,
     version: claim.version,
     predecessorRequestId: claim.predecessor_request_id,
-    lines: lines.rows,
+    lines,
     revisions: revisions.rows,
     payment: ledger
       ? {
@@ -889,6 +902,32 @@ export async function getClaim(db: Queryable, grant: AccessGrant, claimId: strin
         }
       : null,
   };
+}
+
+/**
+ * FR-072 "a returned claim retains its submitted evidence", FR-074 "retain earlier submitted revisions" (docs/03 I-94 item 1, decided
+ * under owner delegation, 6 Nov 2026): every submitted revision before the current one, as it was reviewed, with its lines, the amounts
+ * decided on them and each line's receipt as presence and scan state. Read under exactly the claim's own rules (assertClaimReadable,
+ * revisionLines), so whoever cannot read the claim finds nothing here either. A receipt's content opens only through
+ * GET /expense/lines/:id/receipt, which keeps the receipt grant, the released-only rule and the read audit.
+ */
+export async function getEarlierRevisions(db: Queryable, grant: AccessGrant, claimId: string, withReasons = false) {
+  const claim = (
+    await db.query<{ employee_id: string; currency: string; current_revision: number }>(
+      `select employee_id, currency_code as currency, current_revision from expense_claim where company_id = $1 and id = $2`,
+      [grant.companyId, claimId],
+    )
+  ).rows[0];
+  if (!claim) throw notFound();
+  await assertClaimReadable(db, grant, claimId, claim.employee_id);
+  const earlier = (
+    await db.query<{ revision: number }>(`${SUBMITTED_REVISIONS} and r.revision < $3 order by r.revision`, [grant.companyId, claimId, claim.current_revision])
+  ).rows;
+  const items = [];
+  for (const summary of earlier) {
+    items.push({ ...summary, lines: await revisionLines(db, grant, claimId, claim.employee_id, summary.revision, withReasons) });
+  }
+  return { claimId, currency: claim.currency, currentRevision: claim.current_revision, items };
 }
 
 // ---------------------------------------------------------------------------------------------------------

@@ -294,7 +294,8 @@ describe.runIf(isModuleActive('lifecycle') && isModuleActive('payroll'))('I-85 s
   it('FR-039: the PF, ESIC and professional tax working registers of the October run read the recorded valuations, with totals', async () => {
     const operator = await h.actor(A, 'PAYROLL_OPERATOR');
     const reader = await h.actor(A, 'HR_ADMINISTRATOR', { extra: ['payroll_report.read.amount'] });
-    // The registers are AVAILABLE while their packs are active; the filing formats and the other outputs are not configured.
+    // The registers are AVAILABLE while their packs are active; the filing formats and the other outputs are not configured, except
+    // the EDOC export of issued payslips, which needs no pack (I-97 item 1). The income tax pack is still a draft here.
     const list = await ok<{ items: { code: string; status: string; reason: string }[] }>(await h.call(operator, 'GET', '/v1/payroll-outputs/statutory-outputs'));
     expect(Object.fromEntries(list.items.map((i) => [i.code, i.status]))).toEqual({
       PF_REGISTER: 'AVAILABLE',
@@ -304,7 +305,7 @@ describe.runIf(isModuleActive('lifecycle') && isModuleActive('payroll'))('I-85 s
       FORM_16: 'NOT_CONFIGURED',
       FORM_24Q: 'NOT_CONFIGURED',
       NPS_EXPORT: 'NOT_CONFIGURED',
-      EDOC_EXPORT: 'NOT_CONFIGURED',
+      EDOC_EXPORT: 'AVAILABLE',
     });
     expect(await ok(await h.call(operator, 'GET', '/v1/payroll-outputs/statutory-outputs/PF_REGISTER'))).toMatchObject({ status: 'AVAILABLE', format: 'WORKING_REGISTER' });
     const path = (code: string) => `/v1/payroll-outputs/runs/${october.runId}/statutory-registers/${code}`;

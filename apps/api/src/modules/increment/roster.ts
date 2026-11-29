@@ -20,6 +20,7 @@ import { HttpError, notFound } from '../../http/errors.js';
 import { type AccessGrant, SqlParams } from '../access/authorize.js';
 import { isModuleActive } from '../registry.js';
 import { type CycleRow, loadCycle, lockCycleCode, requireCompanyScope } from './cycles.js';
+import { GROUP_RULES_ON } from './group-rules.js';
 
 /** Why an employee of the cycle has no new case, and what repairs it. */
 export const EXCLUSION_REPAIR: Readonly<Record<string, string>> = {
@@ -149,7 +150,10 @@ function candidateSql(
     select c.employee_id, e.employee_code, st.code as status, c.occ as occurrence_key, to_char(c.s, 'YYYY-MM-DD') as scheduled_date,
            to_char(x.eff, 'YYYY-MM-DD') as effective_date, ${inPeriod('c.s')} as scheduled_in_period, ${inPeriod('x.eff')} as in_period,
            p.id as plan_id,
-           (case when p.id is null then ${rule} = 'COMPANY_DEFAULT' else pc.code = ${code} end) as member,
+           -- FR-091 (I-95): the plan in force decides; without one, the winning group rule on the date; else the company default.
+           (case when p.id is not null then pc.code = ${code}
+                 when gr.id is not null then gr.cycle_code = ${code}
+                 else ${rule} = 'COMPANY_DEFAULT' end) as member,
            exists (select 1 from increment_case k where k.company_id = e.company_id and k.employee_id = e.id and k.cycle_occurrence_key = c.occ) as has_case,
            exists (select 1 from increment_case k where k.company_id = e.company_id and k.employee_id = e.id and k.cycle_occurrence_key = c.occ
                       and k.opened_by_job_id = ${job}) as own_case,
@@ -175,6 +179,7 @@ function candidateSql(
       left join employee_increment_plan p on p.company_id = e.company_id and p.employee_id = e.id and p.superseded_at is null
            and p.effective_from <= c.s and (p.effective_to is null or p.effective_to > c.s)
       left join increment_cycle pc on pc.company_id = p.company_id and pc.id = p.cycle_id
+      left join lateral (${GROUP_RULES_ON('e.company_id', 'e.id', 'c.s')} limit 1) gr on true
       cross join lateral (select case when p.override_occurrence_key = c.occ then p.override_review_date else c.s end as eff) x
       left join salary_arrangement sa on sa.company_id = e.company_id and sa.employee_id = e.id
            and sa.effective_from < x.eff and (sa.effective_to is null or sa.effective_to >= x.eff)
@@ -470,7 +475,8 @@ export async function openReviewChunk(
       exclude(c, reason);
       continue;
     }
-    // FR-091 company rule: an employee without a plan joins the company-default cycle with a plan covering the gap.
+    // FR-091 company and group rules: an employee without a plan joins the cycle of the group rule or the company default (the
+    // one that made them a member above) with a plan covering the gap.
     const planId =
       c.plan_id ??
       (

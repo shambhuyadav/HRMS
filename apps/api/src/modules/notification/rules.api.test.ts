@@ -162,6 +162,76 @@ describe('rule revisions (FR-085)', () => {
   });
 });
 
+describe('reminder timing is part of the rule revision (FR-085, FR-082, BR-031; I-98)', () => {
+  const timingOf = (r: Record<string, unknown>) => [r.waitBusinessDays, r.leadDays, r.overdueEveryDays];
+  const refusal = async (code: string, body: Record<string, unknown>) => {
+    const res = await propose(code, { expectedRevision: 1, effectiveFrom: inFuture(60), ...body });
+    return [res.statusCode, res.json().error, res.json().details];
+  };
+
+  it('FR-085: the timed rules carry the DF03 and DF11 timing from the start, and no other rule carries any', async () => {
+    expect(timingOf((await rules('APPROVAL_REMINDER'))[0]!)).toEqual([2, null, null]);
+    expect(timingOf((await rules('APPROVAL_ESCALATION'))[0]!)).toEqual([5, null, null]);
+    expect(timingOf((await rules('CONFIRMATION_DUE'))[0]!)).toEqual([null, [30, 7, 1, 0], null]);
+    expect(timingOf((await rules('CONFIRMATION_OVERDUE'))[0]!)).toEqual([null, null, 7]);
+    for (const code of ['CONFIRMATION_DUE_HR', 'CONFIRMATION_OVERDUE_HR', 'LEAVE_SUBMITTED']) expect(timingOf((await rules(code))[0]!), code).toEqual([null, null, null]);
+  });
+
+  it('FR-085, BR-031: timing changes only on the rule that carries it and within its bounds; new wording carries it over; the approver sees it beside the timing in force', async () => {
+    const n = Number((await h.one<{ n: string }>(`select count(*) as n from notification_rule where company_id = $1`, [A.id])).n);
+    // CONFIRMATION_DUE_HR follows CONFIRMATION_DUE, and each timed rule has its own kind of timing.
+    expect(await refusal('CONFIRMATION_DUE_HR', { leadDays: [14] })).toEqual([422, 'TIMING_NOT_APPLICABLE', { field: 'leadDays', carried: null }]);
+    expect(await refusal('CONFIRMATION_DUE', { waitBusinessDays: 3 })).toEqual([422, 'TIMING_NOT_APPLICABLE', { field: 'waitBusinessDays', carried: 'leadDays' }]);
+    expect(await refusal('APPROVAL_REMINDER', { waitBusinessDays: 0 })).toEqual([422, 'TIMING_OUT_OF_RANGE', { field: 'waitBusinessDays', min: 1, max: 30 }]);
+    expect(await refusal('APPROVAL_ESCALATION', { waitBusinessDays: 31 })).toEqual([422, 'TIMING_OUT_OF_RANGE', { field: 'waitBusinessDays', min: 1, max: 30 }]);
+    expect(await refusal('CONFIRMATION_DUE', { leadDays: [] })).toEqual([422, 'TIMING_OUT_OF_RANGE', { field: 'leadDayCount', min: 1, max: 10 }]);
+    expect(await refusal('CONFIRMATION_DUE', { leadDays: [30, 400] })).toEqual([422, 'TIMING_OUT_OF_RANGE', { field: 'leadDays', min: 0, max: 365 }]);
+    expect(await refusal('CONFIRMATION_OVERDUE', { overdueEveryDays: 31 })).toEqual([422, 'TIMING_OUT_OF_RANGE', { field: 'overdueEveryDays', min: 1, max: 30 }]);
+    // The same days in another order, one named twice: nothing changes.
+    expect((await refusal('CONFIRMATION_DUE', { leadDays: [0, 1, 7, 30, 7] })).slice(0, 2)).toEqual([422, 'NO_CHANGE']);
+    expect(Number((await h.one<{ n: string }>(`select count(*) as n from notification_rule where company_id = $1`, [A.id])).n)).toBe(n);
+
+    const reworded = await propose('APPROVAL_ESCALATION', {
+      expectedRevision: 1,
+      effectiveFrom: inFuture(60),
+      bodyTemplate: 'A {{requestKind}} request has waited {{waitingDays}} business days; please review its routing.',
+    });
+    expect(reworded.statusCode, reworded.body).toBe(201);
+    expect(reworded.json()).toMatchObject({ waitBusinessDays: 5, leadDays: null, overdueEveryDays: null });
+    expect((await rejectIt(reworded.json().id)).statusCode).toBe(200);
+
+    const retimed = await propose('CONFIRMATION_OVERDUE', { expectedRevision: 1, effectiveFrom: inFuture(60), overdueEveryDays: 3, reason: 'Overdue reviews every 3 days (synthetic)' });
+    expect(retimed.statusCode, retimed.body).toBe(201);
+    expect(retimed.json()).toMatchObject({ revision: 2, templateRevision: 1, overdueEveryDays: 3 });
+    const listed = ((await h.call(owner, 'GET', '/v1/notifications/rules/proposals')).json().items as Record<string, unknown>[]).find((i) => i.id === retimed.json().id)!;
+    expect(listed).toMatchObject({ overdueEveryDays: 3, currentOverdueEveryDays: 7 });
+    const audit = await h.one<{ before_values: { operational: Record<string, unknown> }; after_values: { operational: Record<string, unknown> } }>(
+      `select before_values, after_values from audit_event where company_id = $1 and resource_code = 'notification_rule' and record_key = $2 and action = 'REVISE'`,
+      [A.id, retimed.json().id],
+    );
+    expect([audit.before_values.operational.overdueEveryDays, audit.after_values.operational.overdueEveryDays]).toEqual([7, 3]);
+    expect((await rejectIt(retimed.json().id)).statusCode).toBe(200);
+  });
+
+  it('FR-085: the database holds it too: timing only on the rule it times, valid days, fixed once written', async () => {
+    const revisionOne = async (code: string) => (await h.one<{ id: string }>(`select id from notification_rule where company_id = $1 and code = $2 and revision = 1`, [A.id, code])).id;
+    await expectSqlError(h.db.query(`update notification_rule set wait_business_days = 3 where id = $1`, [await revisionOne('APPROVAL_REMINDER')]), CHECK_VIOLATION);
+    await expectSqlError(h.db.query(`update notification_rule set lead_days = null where id = $1`, [await revisionOne('CONFIRMATION_DUE')]), CHECK_VIOLATION);
+    const copy = (id: string, timing: { wait: number | null; lead: string | null; every: number | null }) =>
+      h.db.query(
+        `insert into notification_rule (company_id, code, revision, event_type, channel, recipient_selector, template_code, template_revision, template_id, optional_event,
+                                        effective_from, active, publication_state, created_by, wait_business_days, lead_days, overdue_every_days)
+         select company_id, code, 98, event_type, channel, recipient_selector, template_code, template_revision, template_id, optional_event,
+                now() + interval '1 day', active, 'PROPOSED', created_by, $2, $3::smallint[], $4 from notification_rule where id = $1`,
+        [id, timing.wait, timing.lead, timing.every],
+      );
+    await expectSqlError(copy(await revisionOne('CONFIRMATION_DUE_HR'), { wait: null, lead: '{30,7}', every: null }), CHECK_VIOLATION); // not the timed rule
+    await expectSqlError(copy(await revisionOne('CONFIRMATION_DUE'), { wait: null, lead: '{0,30}', every: null }), CHECK_VIOLATION); // largest first
+    await expectSqlError(copy(await revisionOne('CONFIRMATION_DUE'), { wait: null, lead: null, every: null }), CHECK_VIOLATION); // the timed rule needs its timing
+    await expectSqlError(copy(await revisionOne('CONFIRMATION_OVERDUE'), { wait: null, lead: null, every: 0 }), CHECK_VIOLATION);
+  });
+});
+
 describe('publication needs independent approval (C6 Notification Administrator; DF12)', () => {
   const proposed = async (code: string, body: Record<string, unknown> = {}) => {
     const res = await propose(code, { expectedRevision: (await latestRevision(code)), effectiveFrom: inFuture(60), bodyTemplate: `Reworded ${Date.now()}.`, ...body });

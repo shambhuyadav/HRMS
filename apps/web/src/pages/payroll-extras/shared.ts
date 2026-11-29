@@ -4,6 +4,10 @@ export const CHALLAN_READ = 'payroll_challan.read.operational';
 export const CHALLAN_MANAGE = 'payroll_challan.manage.operational';
 export const TAX_READ = 'payroll_tax_input.read.amount';
 export const TAX_IMPORT = 'payroll_tax_input.import.amount';
+/** I-93: deciding an uploaded batch, or a tax adjustment, someone else uploaded or proposed (FR-031, FR-036). */
+export const TAX_APPROVE = 'payroll_tax_input.approve.amount';
+/** I-93: proposing a tax adjustment with its reason (FR-036). */
+export const TAX_ADJUST = 'payroll_tax_input.adjust.amount';
 export const MAPPING_READ = 'payroll_gl_mapping.read.operational';
 export const MAPPING_MANAGE = 'payroll_gl_mapping.manage.operational';
 export const REPORT_READ = 'payroll_report.read.amount';

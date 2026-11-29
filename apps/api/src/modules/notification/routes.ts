@@ -188,6 +188,10 @@ export async function notificationRoutes(app: FastifyInstance, opts: { db: Datab
             active: { type: 'boolean' },
             subjectTemplate: { type: ['string', 'null'], maxLength: 200 },
             bodyTemplate: { type: 'string', minLength: 1, maxLength: 1000 },
+            // I-98 reminder timing; the service checks which rule carries it and its bounds (TIMING_NOT_APPLICABLE, TIMING_OUT_OF_RANGE).
+            waitBusinessDays: { type: 'integer' },
+            leadDays: { type: 'array', items: { type: 'integer' } },
+            overdueEveryDays: { type: 'integer' },
             reason: { type: 'string', minLength: 1, maxLength: 500 },
           },
         },

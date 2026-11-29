@@ -1,9 +1,10 @@
 // Payroll reports and statutory outputs (FR-038; FR-039; H7 payroll freeze register, bank output manifest; DF07
 // accounting exports; H8). Module-local endpoints within the caller's row scope; amounts only under the confidential
 // payroll_report grant. Outputs that need content the company has not supplied are reported NOT_CONFIGURED, never
-// guessed: the journal voucher needs a configured chart mapping (DF07 "configured chart mappings"), and the
-// statutory registers, certificates and returns need activated rule packs and owner-supplied period templates (FR-039
-// acceptance; H8), with the source labels preserved until the payroll owner confirms naming and applicability.
+// guessed: the journal voucher is the salary JV of payroll-extras/jv.ts, which reads NOT_CONFIGURED until the company's
+// GL mapping covers every head of the run (DF07 "configured chart mappings"), and the statutory registers, certificates
+// and returns need activated rule packs and owner-supplied period templates (FR-039 acceptance; H8), with the source
+// labels preserved until the payroll owner confirms naming and applicability.
 import type { Queryable } from '../../db/queryable.js';
 import { HttpError, notFound } from '../../http/errors.js';
 import { type AccessGrant, employeeScopePredicate, SqlParams } from '../access/authorize.js';
@@ -226,14 +227,7 @@ export async function comparisonRows(db: Queryable, grant: AccessGrant, runId: s
   return (await comparisonReport(db, grant, runId)).items as Record<string, unknown>[];
 }
 
-/** FR-038 JV: needs a configured, approved chart mapping (DF07); none exists, so nothing is produced. */
-export function journalVoucher(): never {
-  throw new HttpError(409, 'NOT_CONFIGURED', 'A journal voucher needs an approved chart-of-accounts mapping for payroll heads; none is configured', {
-    code: 'JV_CHART_MAPPING_NOT_CONFIGURED',
-  });
-}
-
-/** FR-039 outputs with their preserved source labels; each needs an activated rule pack and an owner-supplied template. */
+/** FR-039 outputs with their preserved source labels; each filing, certificate or return needs an activated rule pack and an owner-supplied template. */
 export const STATUTORY_OUTPUTS = [
   { code: 'PF_REGISTER', sourceLabel: 'PF register' },
   { code: 'ESIC_REGISTER', sourceLabel: 'ESIC register' },
@@ -250,8 +244,8 @@ export const STATUTORY_OUTPUTS = [
  * welfare fund registers are WORKING registers of a payroll run, read from what its calculation recorded (payroll_record_statutory: the
  * pinned pack revision, the wages, option, coverage, state and slab, and each output's amount), never computed again. A register is
  * AVAILABLE while its pack (PF, ESIC, or any PT_<state> or LWF_<state>) has an ACTIVE revision. It is not a filing: the filing formats
- * (ECR, ESIC, PT and LWF returns) still need the owner's period template and an approved sample, as do Form 16, Form 24Q, NPS and
- * EDOC, which stay NOT_CONFIGURED.
+ * (ECR, ESIC, PT and LWF returns) still need the owner's period template and an approved sample, as do the Form 16 certificate, the
+ * Form 24Q return and the NPS export (BUILT_OUTPUTS below says what is read for Form 16, Form 24Q and EDOC; NPS stays NOT_CONFIGURED).
  */
 const REGISTERS = {
   PF_REGISTER: {
@@ -278,12 +272,49 @@ const REGISTERS = {
 type RegisterCode = keyof typeof REGISTERS;
 const isRegister = (code: string): code is RegisterCode => Object.hasOwn(REGISTERS, code);
 
-const NEEDS_ALL = ['activated statutory rule pack (rates and applicability)', 'owner-supplied period template', 'approved sample'];
+const RULE_PACK_NEEDED = 'activated statutory rule pack (rates and applicability)';
+const NEEDS_ALL = [RULE_PACK_NEEDED, 'owner-supplied period template', 'approved sample'];
+
+/**
+ * FR-039 outputs built beside the run registers (gap fixes of 29 Nov 2026, decided under owner delegation, 6 Nov 2026, docs/03 I-97
+ * item 1). None is the filing or the certificate, so each still says what that needs; `path` is where it is read or requested.
+ * - FORM_16: the Form 16 Part B working data of one employee and year (tax-declarations/form16.ts), valued under the active INCOME_TAX
+ *   pack; Part A comes from TRACES, so no certificate is issued (FR-107 stays blocked).
+ * - FORM_24Q: the quarter's TDS on salary (tdsRegister below), the working data the return would be prepared from.
+ * - EDOC_EXPORT: a ZIP of a month's issued payslips (payroll-extras/edoc.ts); it needs no statutory pack (pack null).
+ * AVAILABLE while the pack has an ACTIVE revision, as a register is; NOT_CONFIGURED (RULE_PACK_NOT_ACTIVE) otherwise.
+ */
+const BUILT_OUTPUTS = {
+  FORM_16: {
+    pack: 'INCOME_TAX',
+    format: 'WORKING_DATA',
+    path: '/v1/payroll/form16/part-b?employeeId={employeeId}&fiscalYear={fiscalYear}',
+    needs: ['Part A from TRACES (the employer TAN, the challans and the certificate number) and the owner-supplied certificate template'],
+  },
+  FORM_24Q: {
+    pack: 'INCOME_TAX',
+    format: 'WORKING_DATA',
+    path: '/v1/payroll-outputs/tds-register?fiscalYear={fiscalYear}&quarter={quarter}',
+    needs: ['the TAN, deductee PANs, challan details and the owner-supplied template for the return'],
+  },
+  EDOC_EXPORT: { pack: null, format: 'PAYSLIP_ARCHIVE', path: '/v1/payroll-extras/edoc-exports', needs: [] },
+} as const satisfies Record<string, { pack: string | null; format: string; path: string; needs: readonly string[] }>;
+type BuiltCode = keyof typeof BUILT_OUTPUTS;
+type BuiltOutput = (typeof BUILT_OUTPUTS)[BuiltCode];
+const isBuilt = (code: string): code is BuiltCode => Object.hasOwn(BUILT_OUTPUTS, code);
+
+/** The state of a built output: AVAILABLE as its format while its pack is active (or it needs none). */
+function builtOutputState(output: { code: string; sourceLabel: string }, built: BuiltOutput, activePacks: readonly string[]) {
+  const packReady = built.pack === null || activePacks.includes(built.pack);
+  if (!packReady) return { ...output, status: 'NOT_CONFIGURED', reason: 'RULE_PACK_NOT_ACTIVE', needs: [RULE_PACK_NEEDED, ...built.needs] };
+  return { ...output, status: 'AVAILABLE', format: built.format, reason: built.format, needs: [...built.needs] };
+}
 
 export async function statutoryOutputs(db: Queryable, companyId: string) {
   const active = (await db.query<{ code: string }>(`select distinct code from statutory_rule_pack where company_id = $1 and state = 'ACTIVE'`, [companyId])).rows.map((r) => r.code);
   return {
     items: STATUTORY_OUTPUTS.map((o) => {
+      if (isBuilt(o.code)) return builtOutputState(o, BUILT_OUTPUTS[o.code], active);
       if (!isRegister(o.code)) return { ...o, status: 'NOT_CONFIGURED', reason: 'RULE_PACK_AND_TEMPLATE_NOT_CONFIGURED', needs: NEEDS_ALL };
       const def = REGISTERS[o.code];
       return active.some((c) => def.packs(c))
@@ -296,6 +327,7 @@ export async function statutoryOutputs(db: Queryable, companyId: string) {
 export async function statutoryOutput(db: Queryable, companyId: string, code: string) {
   if (!STATUTORY_OUTPUTS.some((o) => o.code === code)) throw notFound();
   const item = (await statutoryOutputs(db, companyId)).items.find((o) => o.code === code)!;
+  if (item.status === 'AVAILABLE' && isBuilt(code)) return { ...item, path: BUILT_OUTPUTS[code].path };
   if (item.status === 'AVAILABLE') return { ...item, runPath: `/v1/payroll-outputs/runs/{runId}/statutory-registers/${code}` };
   throw new HttpError(409, 'NOT_CONFIGURED', 'This statutory output needs an activated rule pack and an owner-supplied template; none is configured', {
     code: item.reason,
@@ -310,8 +342,8 @@ const QUARTER_MONTHS: Record<number, [number, number]> = { 1: [4, 6], 2: [7, 9],
  * financial year, per employee within the payroll register's scope (never the caller's own) and per month: the taxable salary paid and the
  * TDS deducted, from PROCESSED_LOCKED payroll (taxable: EARNING lines whose head is not NON_TAXABLE; TDS: DEDUCTION lines on heads coded
  * TDS) and from final settlements PAID for a leaving date in the quarter (as tax-declarations/form16.ts counts them), in the leaving
- * month. Not the return: Form 24Q needs the TAN, deductee PANs, challan details and the owner's template, so FORM_24Q stays
- * NOT_CONFIGURED; this is what a return would be prepared and reconciled from.
+ * month. Not the return: Form 24Q needs the TAN, deductee PANs, challan details and the owner's template, so no return is produced and
+ * the statutory outputs list shows FORM_24Q as this working data (BUILT_OUTPUTS); this is what a return would be prepared and reconciled from.
  */
 export async function tdsRegister(db: Queryable, grant: AccessGrant, q: { fiscalYear: string; quarter: number }) {
   const m = /^(\d{4})-(\d{2})$/.exec(q.fiscalYear);

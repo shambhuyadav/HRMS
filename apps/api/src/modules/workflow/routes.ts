@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { type Database, withTransaction } from '../../db/transaction.js';
 import { requireAccess } from '../../http/guard.js';
-import { listCandidates, listRouting, rerouteOpenTask, setFallbackReviewers } from './admin.js';
+import { type FallbackReviewerInput, listCandidates, listRouting, rerouteOpenTask, setFallbackReviewers } from './admin.js';
 import { strandedTasks } from './engine.js';
 
 export async function workflowRoutes(app: FastifyInstance, opts: { db: Database }): Promise<void> {
@@ -39,7 +39,13 @@ export async function workflowRoutes(app: FastifyInstance, opts: { db: Database 
                 type: 'object',
                 additionalProperties: false,
                 required: ['userId', 'priority'],
-                properties: { userId: { type: 'string', format: 'uuid' }, priority: { type: 'integer', minimum: 1, maximum: 1000 } },
+                properties: {
+                  userId: { type: 'string', format: 'uuid' },
+                  priority: { type: 'integer', minimum: 1, maximum: 1000 },
+                  // FR-003 dated entries (I-98): first day on the list, and first day off it (none: open-ended).
+                  effectiveFrom: { type: 'string', format: 'date' },
+                  effectiveTo: { type: ['string', 'null'], format: 'date' },
+                },
               },
             },
           },
@@ -49,7 +55,7 @@ export async function workflowRoutes(app: FastifyInstance, opts: { db: Database 
     async (request) => {
       const { kind } = request.params as { kind: string };
       const grant = await requireAccess(db, request, 'workflow', 'manage', ['operational'], { requireAll: true });
-      return withTransaction(db, (tx) => setFallbackReviewers(tx, grant, kind, (request.body as { reviewers: { userId: string; priority: number }[] }).reviewers));
+      return withTransaction(db, (tx) => setFallbackReviewers(tx, grant, kind, (request.body as { reviewers: FallbackReviewerInput[] }).reviewers));
     },
   );
 

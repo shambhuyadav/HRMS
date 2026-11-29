@@ -2,7 +2,7 @@
 // derived result and why the status changed, an amendment is offered only with the duty and never on a locked day, and
 // the export takes the same filters. Synthetic data only.
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ATTENDANCE_CONTROL_SCREENS } from './attendance-control';
@@ -69,6 +69,8 @@ const LOG = {
   items: [{ occurredAt: '2026-03-03T03:30:00.000Z', oldStatus: 'ABSENT', newStatus: 'PRESENT', actorUserId: 'u-1' }],
   revisions: [{ occurredAt: '2026-03-02T20:00:00.000Z', cause: 'PROCESSING', status: 'EXCEPTION', workedMinutes: 0, exceptionCode: 'MISSING_OUT_PUNCH', policyCode: 'DEFAULT', policyRevision: 1 }],
 };
+/** BR-037: the queue of late punches the amendment duty is shown, here empty. */
+const NO_LATE_PUNCHES = { items: [], total: 0, page: 1, pageSize: 25 };
 const choosePeriod = () => {
   fireEvent.change(screen.getByLabelText('From'), { target: { value: '2026-03-01' } });
   fireEvent.change(screen.getByLabelText('To'), { target: { value: '2026-03-31' } });
@@ -134,6 +136,7 @@ describe('attendance control (FR-021, E07)', () => {
   it('amends with a reason under the version shown, and shows a refusal as the server words it', async () => {
     session.permissions = ['attendance.amend.operational'];
     const calls = mockApi({
+      'GET /v1/attendance/late-punches': [200, NO_LATE_PUNCHES],
       'GET /v1/attendance/records?': [200, { items: [row()], total: 1, page: 1, pageSize: 25 }],
       'GET /v1/attendance/records/r-1/day': [200, DAY],
       'GET /v1/attendance/records/r-1/amendments': [200, { items: [], revisions: [] }],
@@ -153,6 +156,7 @@ describe('attendance control (FR-021, E07)', () => {
   it('a day a processed payroll used says so and offers no amendment, whatever the duty', async () => {
     session.permissions = ['attendance.amend.operational'];
     mockApi({
+      'GET /v1/attendance/late-punches': [200, NO_LATE_PUNCHES],
       'GET /v1/attendance/records?': [200, { items: [row({ payrollLocked: true })], total: 1, page: 1, pageSize: 25 }],
       'GET /v1/attendance/records/r-1/day': [200, DAY],
       'GET /v1/attendance/records/r-1/amendments': [200, { items: [], revisions: [] }],
@@ -178,5 +182,133 @@ describe('attendance control (FR-021, E07)', () => {
     choosePeriod();
     await screen.findByText('Synthetic One (SYN1)');
     expect(screen.queryByText('Export this list')).toBeNull();
+  });
+});
+
+// FR-022 "Run Eod" on this screen (docs/03 I-96 item 1): the existing processing route, behind its own duty, with the run's outcome.
+describe('process attendance for a date (FR-022)', () => {
+  const PROCESS = 'attendance.process.operational';
+  const job = (state: string, result: Record<string, unknown>) => ({
+    id: 'job-1',
+    kind: 'ATTENDANCE_PROCESSING',
+    state,
+    parameters: { workDate: '2026-03-02' },
+    processed: 2,
+    result,
+    errorCode: null,
+    attempts: 1,
+    nextAttemptAt: null,
+    createdAt: '2026-03-03T03:30:00.000Z',
+    startedAt: '2026-03-03T03:30:00.000Z',
+    finishedAt: state === 'COMPLETED' ? '2026-03-03T03:31:00.000Z' : null,
+  });
+  const COUNTS = { workDate: '2026-03-02', employees: 2, CREATED: 0, UPDATED: 0, UNCHANGED: 1, SKIPPED_AMENDED: 0, SKIPPED_LOCKED: 1, NO_POLICY: 0 };
+
+  it('FR-022: the action is offered only with the processing duty', () => {
+    session.permissions = ['attendance.amend.operational'];
+    mockApi({ 'GET /v1/attendance/late-punches': [200, NO_LATE_PUNCHES] });
+    open();
+    expect(screen.queryByRole('form', { name: 'Process attendance for a date' })).toBeNull();
+    cleanup();
+    session.permissions = [PROCESS];
+    open();
+    expect(screen.getByRole('form', { name: 'Process attendance for a date' })).toBeTruthy();
+  });
+
+  it('FR-022: processes the chosen date through the processing route and shows the run and its counts; a second press runs it again', async () => {
+    session.permissions = [PROCESS];
+    const calls = mockApi({
+      'POST /v1/attendance/processing': [202, { jobId: 'job-1', state: 'QUEUED' }],
+      'GET /v1/bulk-jobs/job-1': [200, job('COMPLETED', COUNTS)],
+    });
+    open();
+    const process = screen.getByRole('button', { name: 'Process attendance' }) as HTMLButtonElement;
+    expect(process.disabled).toBe(true); // no date chosen yet
+    fireEvent.change(screen.getByLabelText('Work date'), { target: { value: '2026-03-02' } });
+    fireEvent.click(process);
+
+    const status = await screen.findByRole('region', { name: 'Background job status' });
+    expect(await within(status).findByText('Attendance processing')).toBeTruthy();
+    expect(within(status).getByText('Completed')).toBeTruthy();
+    expect(within(status).getByText('Attendance records unchanged').nextSibling?.textContent).toBe('1');
+    expect(within(status).getByText('Days a processed payroll used, left as they are').nextSibling?.textContent).toBe('1');
+
+    await waitFor(() => expect(process.disabled).toBe(false));
+    fireEvent.click(process);
+    await waitFor(() => expect(calls.filter((c) => c.method === 'POST')).toHaveLength(2));
+    const [first, second] = calls.filter((c) => c.method === 'POST');
+    expect(first!.url).toBe('/v1/attendance/processing');
+    expect(first!.body).toMatchObject({ workDate: '2026-03-02', idempotencyKey: expect.any(String) });
+    // A new request each time: the rerun is a new run, not a replay of the first.
+    expect(second!.body!.idempotencyKey).not.toBe(first!.body!.idempotencyKey);
+  });
+
+  it('FR-022: a refusal of the route is shown, and one press sends one request', async () => {
+    session.permissions = [PROCESS];
+    const calls = mockApi({ 'POST /v1/attendance/processing': [403, { error: 'FORBIDDEN', message: 'Not permitted' }] });
+    open();
+    fireEvent.change(screen.getByLabelText('Work date'), { target: { value: '2026-03-02' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Process attendance' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('Not permitted');
+    expect(calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    expect(screen.queryByRole('region', { name: 'Background job status' })).toBeNull();
+  });
+});
+
+// BR-037 "Late punches enter approved open-period amendment processing" (docs/03 I-96 item 2).
+describe('late punches on payroll-locked days (BR-037)', () => {
+  const LATE = {
+    id: 'lp-1',
+    employeeId: 'e-1',
+    employeeCode: 'SYN1',
+    employeeName: 'Synthetic One',
+    workDate: '2026-03-02',
+    occurredAt: '2026-03-02T03:30:00.000Z',
+    direction: 'IN',
+    sourceKind: 'BIOMETRIC_API',
+    storedAt: '2026-04-03T03:30:00.000Z',
+    payrollPeriodCode: '2026-03',
+    frozenAt: '2026-04-01T03:30:00.000Z',
+    state: 'OPEN',
+    resolutionReason: null,
+    resolvedAt: null,
+    version: 1,
+  };
+
+  it('BR-037: the amendment duty sees the open late punches and resolves one with a reason under the version shown', async () => {
+    session.permissions = ['attendance.amend.operational'];
+    const calls = mockApi({
+      'GET /v1/attendance/late-punches': [200, { items: [LATE], total: 1, page: 1, pageSize: 25 }],
+      'POST /v1/attendance/late-punches/lp-1/resolve': [200, { id: 'lp-1', state: 'RESOLVED' }],
+    });
+    open();
+    const table = await screen.findByRole('table', { name: 'Late punches on payroll-locked days' });
+    expect(within(table).getByText('Synthetic One (SYN1)')).toBeTruthy();
+    expect(within(table).getByText(/^In at .*, biometric device$/)).toBeTruthy();
+    expect(within(table).getByText('Period 2026-03')).toBeTruthy();
+    expect(calls.find((c) => c.url.startsWith('/v1/attendance/late-punches'))!.url).toBe('/v1/attendance/late-punches?state=OPEN&page=1&pageSize=25');
+
+    fireEvent.click(within(table).getByRole('button', { name: 'Resolve SYN1 on 2 Mar 2026' }));
+    const form = screen.getByRole('form', { name: 'Resolve SYN1 on 2 Mar 2026' });
+    const confirm = within(form).getByRole('button', { name: 'Confirm' }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true); // a reason first
+    fireEvent.change(within(form).getByLabelText('How it was handled in the open period'), { target: { value: ' Paid through the April run (synthetic) ' } });
+    fireEvent.click(confirm);
+    await waitFor(() => expect(calls.filter((c) => c.method === 'POST').map((c) => [c.url, c.body])).toEqual([['/v1/attendance/late-punches/lp-1/resolve', { expectedVersion: 1, reason: 'Paid through the April run (synthetic)' }]]));
+    // The queue is read again after the resolution.
+    await waitFor(() => expect(calls.filter((c) => c.method === 'GET' && c.url.startsWith('/v1/attendance/late-punches'))).toHaveLength(2));
+  });
+
+  it('BR-037: an empty queue says so, and without the amendment duty the queue is not shown', async () => {
+    session.permissions = ['attendance.amend.operational'];
+    mockApi({ 'GET /v1/attendance/late-punches': [200, NO_LATE_PUNCHES] });
+    open();
+    expect(await screen.findByText('No late punch is waiting.')).toBeTruthy();
+    cleanup();
+    session.permissions = [];
+    const calls = mockApi({});
+    open();
+    expect(screen.queryByText('Late punches on payroll-locked days')).toBeNull();
+    expect(calls.some((c) => c.url.startsWith('/v1/attendance/late-punches'))).toBe(false);
   });
 });

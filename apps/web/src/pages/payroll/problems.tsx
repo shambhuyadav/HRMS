@@ -20,6 +20,7 @@ export type Act =
   | 'own'
   | 'download'
   | 'export'
+  | 'journal'
   | 'loan-request'
   | 'loan-upload'
   | 'loan-withdraw'
@@ -106,6 +107,8 @@ export const ACT_REFUSALS: Partial<Record<Act, Record<string, string>>> = {
     ACCESS_REVOKED: 'Your access changed after the request, so nothing was generated.',
     REPORT_UNAVAILABLE: 'This export is no longer available, so nothing was generated.',
   },
+  // The run's salary journal voucher (payroll-extras/jv.ts): it holds every record of the run, the requester's own pay included.
+  journal: { SELF_INCLUDED: 'Your own pay is in this run, so someone else prepares its journal voucher.' },
   // The shared batch import (imports/batch.ts, jobs.ts) answering the LOAN_REQUESTS_V1 upload.
   'loan-upload': {
     INVALID_HEADER: 'The file does not use the LOAN_REQUESTS_V1 header: download the template and keep exactly its header line.',
@@ -186,7 +189,8 @@ export const REFUSALS: Record<string, string> = {
   SALARY_STOPS_CHANGED: 'Salary stops changed after the calculation: return the run to calculate a new revision.',
   LOAN_BALANCE_CHANGED: 'A loan changed after the calculation, so a recovery line is no longer covered: return the run to calculate a new revision.',
   MASTERS_CHANGED: 'A salary arrangement, unpaid leave, reviewed attendance or a leaving date was approved after the calculation: return the run to calculate a new revision.',
-  STATUTORY_CHANGED: 'A statutory rule pack, PF option, work location state or accepted tax declaration changed after the calculation: return the run to calculate a new revision.',
+  STATUTORY_CHANGED:
+    'A statutory rule pack, PF option, work location state, accepted tax declaration or approved tax input changed after the calculation: return the run to calculate a new revision.',
   PROCESSING_STARTED: 'Processing has started: the revision can only be completed.',
   RUN_LOCKED: 'A processed run cannot be cancelled; corrections follow as linked adjustments in a later run.',
   NOT_CALCULATED: 'This revision has no completed calculation.',

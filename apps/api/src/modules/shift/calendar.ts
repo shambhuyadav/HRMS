@@ -9,8 +9,9 @@
 // which every count treats as any other weekly off, and may mark occurrences as half weekly-offs: a working day for every
 // count, which only attendance evaluation measures against the first half of the shift (halfWeeklyOffSql).
 //
-// Workflow waits (notification/reminders.ts, payroll/holds.ts) count "business days" on "the company calendar" (DF03), and
-// no company calendar exists, so they keep Monday to Friday until the owner says which calendar that is.
+// Workflow waits count "business days" on "the company calendar" (DF03). Approval reminders and escalations
+// (notification/reminders.ts) count the working days of the request employee's location calendar here (FR-061; docs/03 I-98,
+// decided under owner delegation, 6 Nov 2026); payroll hold escalations (payroll/holds.ts) still keep Monday to Friday.
 //
 // A calendar change is applied to a day only when that day is next evaluated (I-04's rule): HR reprocesses the dates
 // `evaluatedDays` lists, and a day a processed payroll used stays as it is (I-54).

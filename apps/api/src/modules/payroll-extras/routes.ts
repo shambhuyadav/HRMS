@@ -32,7 +32,17 @@ import { auditEdocRequest, checkEdocMonth, EDOC_KIND, EDOC_SCOPE_CHANGED, edocAr
 import { createGlMapping, type GlMappingInput, listGlMappings, salaryJv } from './jv.js';
 import { checkAsOf, liabilityProvisions } from './liabilities.js';
 import { medicalClaimRows } from './medical.js';
-import { assertFiscalYear, listTaxInputs, pastSalarySpec, perquisiteSpec } from './tax-inputs.js';
+import { decideTaxAdjustment, listTaxAdjustments, proposeTaxAdjustment, TAX_ADJUSTMENT_STATES, type TaxAdjustmentInput } from './tax-adjustments.js';
+import {
+  assertFiscalYear,
+  decideTaxInputBatch,
+  listTaxInputBatches,
+  listTaxInputs,
+  pastSalarySpec,
+  perquisiteSpec,
+  TAX_INPUT_APPROVAL_STATES,
+  taxInputBatchDetail,
+} from './tax-inputs.js';
 
 const uuid = { type: 'string', format: 'uuid' } as const;
 const date = { type: 'string', format: 'date' } as const;
@@ -109,6 +119,9 @@ export async function payrollExtrasRoutes(app: FastifyInstance, opts: { db: Data
     return grant;
   };
   const taxInputImport = access('payroll_tax_input', 'import', 'amount');
+  const taxInputApprove = access('payroll_tax_input', 'approve', 'amount');
+  const taxInputRead = access('payroll_tax_input', 'read', 'amount');
+  const taxAdjust = access('payroll_tax_input', 'adjust', 'amount');
   const mappingRead = access('payroll_gl_mapping', 'read', 'operational');
   const mappingManage = access('payroll_gl_mapping', 'manage', 'operational');
   const reportRead = access('payroll_report', 'read', 'amount');
@@ -231,6 +244,102 @@ export async function payrollExtrasRoutes(app: FastifyInstance, opts: { db: Data
       const q = request.query as { fiscalYear: string; search?: string; employeeId?: string };
       assertFiscalYear(q.fiscalYear);
       return listTaxInputs(db, grant, q);
+    },
+  );
+  // FR-031 (I-93): the independent decision on a committed batch, which only then feeds the income tax projection.
+  app.get(
+    '/payroll-extras/tax-input-batches',
+    { schema: { querystring: { type: 'object', additionalProperties: false, properties: { state: { type: 'string', enum: [...TAX_INPUT_APPROVAL_STATES] } } } } },
+    async (request) => {
+      const grant = await taxInputApprove(request);
+      return listTaxInputBatches(db, grant, request.query as { state?: (typeof TAX_INPUT_APPROVAL_STATES)[number] });
+    },
+  );
+  app.get('/payroll-extras/tax-input-batches/:id', { schema: { params: idParams } }, async (request) => {
+    const { id } = request.params as { id: string };
+    return taxInputBatchDetail(db, await taxInputApprove(request, id), id);
+  });
+  app.post(
+    '/payroll-extras/tax-input-batches/:id/decision',
+    {
+      schema: {
+        params: idParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['decision'],
+          // The reason's presence for a rejection is the service's own check (REASON_REQUIRED), like every payroll decision.
+          properties: { decision: { type: 'string', enum: ['APPROVE', 'REJECT'] }, reason: { type: 'string', maxLength: 500 } },
+        },
+      },
+    },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      const grant = await taxInputApprove(request, id);
+      return withTransaction(db, (tx) => decideTaxInputBatch(tx, grant, id, request.body as { decision: 'APPROVE' | 'REJECT'; reason?: string }));
+    },
+  );
+
+  // ---- FR-036 tax adjustments (I-93): proposed with a reason, decided by someone else, the year's register --------------------
+  app.get(
+    '/payroll-extras/tax-adjustments',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['fiscalYear'],
+          properties: { fiscalYear: { type: 'string', pattern: '^\\d{4}-\\d{2}$' }, employeeId: uuid, state: { type: 'string', enum: [...TAX_ADJUSTMENT_STATES] } },
+        },
+      },
+    },
+    async (request) => {
+      const grant = await taxInputRead(request);
+      return listTaxAdjustments(db, grant, request.query as { fiscalYear: string; employeeId?: string; state?: (typeof TAX_ADJUSTMENT_STATES)[number] });
+    },
+  );
+  app.post(
+    '/payroll-extras/tax-adjustments',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['employeeCode', 'fiscalYear', 'amount'],
+          // The amount's form and the reason's presence are the service's own checks (INVALID_AMOUNT, REASON_REQUIRED).
+          properties: {
+            employeeCode: { type: 'string', minLength: 1, maxLength: 40 },
+            fiscalYear: { type: 'string', maxLength: 7 },
+            amount: { type: 'string', maxLength: 30 },
+            reason: { type: 'string', maxLength: 500 },
+          },
+        },
+      },
+    },
+    async (request, reply) => {
+      const grant = await taxAdjust(request);
+      const created = await withTransaction(db, (tx) => proposeTaxAdjustment(tx, grant, request.body as TaxAdjustmentInput));
+      reply.status(201);
+      return created;
+    },
+  );
+  app.post(
+    '/payroll-extras/tax-adjustments/:id/decision',
+    {
+      schema: {
+        params: idParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['decision', 'expectedVersion'],
+          properties: { decision: { type: 'string', enum: ['APPROVE', 'REJECT'] }, reason: { type: 'string', maxLength: 500 }, expectedVersion: { type: 'integer', minimum: 1 } },
+        },
+      },
+    },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      const grant = await taxInputApprove(request, id);
+      return withTransaction(db, (tx) => decideTaxAdjustment(tx, grant, id, request.body as { decision: 'APPROVE' | 'REJECT'; reason?: string; expectedVersion: number }));
     },
   );
 

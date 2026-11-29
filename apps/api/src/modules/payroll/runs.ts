@@ -1095,10 +1095,10 @@ export async function processRun(db: Database, grant: AccessGrant, runId: string
       });
     }
     // P8a gap 2 (I-85, I-90): likewise the statutory facts the evaluation read — the pack revision in effect, a PF option, a professional
-    // tax state, an accepted tax declaration.
+    // tax state, an accepted tax declaration, an approved tax input (I-93).
     const statutory = await statutoryChanged(tx, grant.companyId, runId);
-    if (statutory.packs + statutory.pfOptions + statutory.ptStates + statutory.lwfStates + statutory.taxDeclarations > 0) {
-      throw new HttpError(409, 'STATUTORY_CHANGED', 'A statutory rule pack, PF option, work location state or accepted tax declaration changed after the calculation; return the run to calculate a new revision', {
+    if (statutory.packs + statutory.pfOptions + statutory.ptStates + statutory.lwfStates + statutory.taxDeclarations + statutory.taxInputs > 0) {
+      throw new HttpError(409, 'STATUTORY_CHANGED', 'A statutory rule pack, PF option, work location state, accepted tax declaration or approved tax input changed after the calculation; return the run to calculate a new revision', {
         records: statutory,
       });
     }

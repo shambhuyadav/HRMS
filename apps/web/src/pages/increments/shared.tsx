@@ -9,6 +9,7 @@ import { useSession } from '../../session';
 import { ErrorNote, NotPermitted } from '../../ui';
 
 export const CYCLE_MANAGE = 'increment_cycle.manage.operational';
+export const CYCLE_ACTIVATE = 'increment_cycle.activate.operational';
 export const READ_OPERATIONAL = 'increment.read.operational';
 export const READ_SALARY = 'increment.read.salary';
 export const READ_HISTORY = 'increment.history_read.salary';
@@ -212,6 +213,8 @@ export function useKeys() {
     const base = ['increments', context] as const;
     return {
       cycles: [...base, 'cycles'] as const,
+      cycleRules: [...base, 'cycle-rules'] as const,
+      cycleOn: (employeeId: string, day: string) => [...base, 'cycle-on', employeeId, day] as const,
       allCases: [...base, 'cases'] as const,
       cases: (state: string) => [...base, 'cases', state] as const,
       employeeSearch: (term: string) => [...base, 'employee-search', term] as const,

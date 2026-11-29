@@ -43,6 +43,8 @@ export interface MappingRevision {
   timestampRule: string;
   approved: boolean;
   ownRevision: boolean;
+  /** BR-035 (I-96 item 3): whether the latest safe preview of this revision passed; approval and activation need it. */
+  previewPassed?: boolean;
   fields: MappingField[];
 }
 

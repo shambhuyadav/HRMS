@@ -5,9 +5,17 @@
 // under owner delegation, 6 Nov 2026 (I-78 item 6): the organisation and the working organisation are the company the role
 // acts for, so they are shown, not chosen; the entity is what the minute comparison measures (worked, scheduled, shortfall,
 // late or overtime-candidate minutes). The server re-checks everything.
+//
+// FR-022 end-of-day processing (decided under owner delegation, 6 Nov 2026, docs/03 I-96 item 1): a holder of the processing duty
+// processes a chosen work date from here. The run is queued as a background job over the role's scope, and its counts and any
+// employee it could not process are shown below the form. Nothing schedules it: DF09 keeps scheduling off except notifications and
+// the biometric fetch.
+//
+// BR-037 (I-96 item 2): the punches stored after a processed payroll used their day wait at the foot of the screen, for the amendment
+// duty to resolve each in the open period. The locked day itself never changes.
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useEffect, useState } from 'react';
 import { FilterBar, FormField, FormGrid } from '@/components/form-field';
 import { Hint } from '@/components/hint';
 import { RowActions, RowActionsCell } from '@/components/row-actions';
@@ -16,11 +24,19 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { api, formatDate } from '../../api';
+import { api, formatDate, idempotencyKey } from '../../api';
 import { useSession } from '../../session';
 import { Badge, Empty, ErrorNote, LIST_PAGE_SIZE, Pager, pageParams, Section, WarningNote } from '../../ui';
+import { BulkJobStatus, useBulkJob } from '../bulk-jobs';
 import { keepOnPage, ReportExport } from '../leave-admin';
 import { MasterFilter, type MasterOption, STATUSES, statusText } from './shared';
+
+/** FR-022: the duty that runs attendance processing (attendance/routes.ts POST /attendance/processing). */
+const PROCESS = 'attendance.process.operational';
+/** BR-037: the duty that amends attendance, which also reads and resolves the late punches of payroll-locked days. */
+const AMEND = 'attendance.amend.operational';
+/** A form opened below a row's buttons. */
+const BELOW_BUTTONS = 'mt-3';
 
 interface ControlRow {
   id: string;
@@ -196,6 +212,161 @@ function StatusCell({ row: r }: { row: ControlRow }) {
   );
 }
 
+/** GET /v1/attendance/late-punches (attendance/late-punches.ts listLatePunches). */
+interface LatePunch {
+  id: string;
+  employeeCode: string;
+  employeeName: string;
+  workDate: string;
+  occurredAt: string;
+  direction: string;
+  sourceKind: string;
+  storedAt: string;
+  payrollPeriodCode: string;
+  version: number;
+}
+
+function ResolveLatePunch({ punch, onResolved }: { punch: LatePunch; onResolved: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState('');
+  const resolve = useMutation({
+    mutationFn: () => api(`/v1/attendance/late-punches/${punch.id}/resolve`, { body: { expectedVersion: punch.version, reason: reason.trim() } }),
+    onSuccess: onResolved,
+  });
+  const name = `${punch.employeeCode} on ${formatDate(punch.workDate)}`;
+  return (
+    <RowActionsCell expanded={open}>
+      <RowActions>
+        <Button type="button" variant="outline" size="sm" aria-label={`Resolve ${name}`} aria-expanded={open} onClick={() => setOpen(!open)}>
+          Resolve
+        </Button>
+      </RowActions>
+      {open && (
+        <FormGrid
+          className={BELOW_BUTTONS}
+          aria-label={`Resolve ${name}`}
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            resolve.mutate();
+          }}
+        >
+          <FormField className="col-span-full">
+            How it was handled in the open period
+            <Input required maxLength={1000} value={reason} onChange={(e) => setReason(e.target.value)} />
+          </FormField>
+          <Button type="submit" disabled={resolve.isPending || !reason.trim()}>
+            Confirm
+          </Button>
+          <ErrorNote error={resolve.error} />
+        </FormGrid>
+      )}
+    </RowActionsCell>
+  );
+}
+
+/**
+ * BR-037 "Late punches enter approved open-period amendment processing" (decided under owner delegation, 6 Nov 2026, docs/03 I-96
+ * item 2): punches stored after a processed payroll used their day. Processing leaves the day as the payroll used it and queues
+ * the punch here; each is resolved in the open period with a reason. Nothing here changes the locked day.
+ */
+function LatePunches() {
+  const qc = useQueryClient();
+  const [page, setPage] = useState(1);
+  const list = useQuery({
+    queryKey: ['attendance-late-punches', page],
+    queryFn: () => api<{ items: LatePunch[]; total: number; page: number; pageSize: number }>(`/v1/attendance/late-punches?state=OPEN&${pageParams(page)}`),
+  });
+  const refresh = () => void qc.invalidateQueries({ queryKey: ['attendance-late-punches'] });
+  return (
+    <Section title="Late punches on payroll-locked days">
+      <Hint>A processed payroll used these days before these punches were stored, so the days stay as they were paid. Handle each in the open period, then resolve it saying how.</Hint>
+      <ErrorNote error={list.error} />
+      {list.isSuccess && list.data.total === 0 && <Empty>No late punch is waiting.</Empty>}
+      {list.isSuccess && list.data.items.length > 0 && (
+        <>
+          <Table aria-label="Late punches on payroll-locked days">
+            <TableHeader>
+              <TableRow>
+                <TableHead scope="col">Date</TableHead>
+                <TableHead scope="col">Employee</TableHead>
+                <TableHead scope="col">Punch</TableHead>
+                <TableHead scope="col">Stored</TableHead>
+                <TableHead scope="col">Used by payroll</TableHead>
+                <TableHead scope="col">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {list.data.items.map((p) => (
+                <TableRow key={p.id}>
+                  <TableCell>{formatDate(p.workDate)}</TableCell>
+                  <TableCell>{`${p.employeeName} (${p.employeeCode})`}</TableCell>
+                  <TableCell>{`${p.direction === 'IN' ? 'In' : 'Out'} at ${formatInstant(p.occurredAt)}, ${p.sourceKind === 'BIOMETRIC_API' ? 'biometric device' : 'manual import'}`}</TableCell>
+                  <TableCell>{formatInstant(p.storedAt)}</TableCell>
+                  <TableCell>{`Period ${p.payrollPeriodCode}`}</TableCell>
+                  <ResolveLatePunch key={p.version} punch={p} onResolved={refresh} />
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+          <Pager page={list.data.page} pageSize={LIST_PAGE_SIZE} total={list.data.total} onPage={setPage} label="Late punch pages" noun="late punch" plural="late punches" />
+        </>
+      )}
+    </Section>
+  );
+}
+
+/** A queued processing run: its live status, and the attendance list below reloaded once it has completed. */
+function ProcessingJob({ jobId }: { jobId: string }) {
+  const qc = useQueryClient();
+  // BulkJobStatus below asks about the job while it runs; this reads the same answers.
+  const job = useBulkJob(jobId, { poll: false });
+  const completed = job.isSuccess && job.data.state === 'COMPLETED';
+  useEffect(() => {
+    if (completed) void qc.invalidateQueries({ queryKey: ['attendance-control'] });
+  }, [completed, qc]);
+  return <BulkJobStatus jobId={jobId} />;
+}
+
+/**
+ * FR-022 "Run Eod": processing of one work date over the role's scope, under the processing duty. Each request is a new run with
+ * its own idempotency key, so a second press after the first has answered runs the date again; with unchanged inputs that run
+ * changes nothing (its records count as unchanged).
+ */
+function ProcessDate() {
+  const [workDate, setWorkDate] = useState('');
+  const [jobId, setJobId] = useState<string | null>(null);
+  const process = useMutation({
+    mutationFn: (day: string) => api<{ jobId: string }>('/v1/attendance/processing', { body: { workDate: day, idempotencyKey: idempotencyKey('attendance-process') } }),
+    onSuccess: (job) => setJobId(job.jobId),
+  });
+  return (
+    <Section title="Process attendance for a date">
+      <FormGrid
+        aria-label="Process attendance for a date"
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          if (workDate) process.mutate(workDate);
+        }}
+      >
+        <FormField>
+          Work date
+          <Input type="date" required value={workDate} onChange={(e) => setWorkDate(e.target.value)} />
+        </FormField>
+        <Button type="submit" disabled={!workDate || process.isPending}>
+          Process attendance
+        </Button>
+      </FormGrid>
+      <Hint>
+        Evaluates the date for every employee in your scope, in the background. Amended days and days a processed payroll used stay as they are. Processing the same date again with nothing changed gives the same result.
+      </Hint>
+      <ErrorNote error={process.error} />
+      {jobId && <ProcessingJob key={jobId} jobId={jobId} />}
+    </Section>
+  );
+}
+
 export function AttendanceControlPage() {
   const { can } = useSession();
   const qc = useQueryClient();
@@ -221,6 +392,7 @@ export function AttendanceControlPage() {
   const refresh = () => void qc.invalidateQueries({ queryKey: ['attendance-control'] });
   return (
     <>
+      {can(PROCESS) && <ProcessDate />}
       <Section title="Attendance control">
         <FilterBar asChild>
           <form onSubmit={keepOnPage}>
@@ -339,6 +511,7 @@ export function AttendanceControlPage() {
         {ready && can('attendance.export.operational') && <ReportExport reportCode="ATTENDANCE_REGISTER" label="Export this list" filters={active} />}
       </Section>
       {opened && <DayPanel key={opened.id} row={opened} onChanged={refresh} />}
+      {can(AMEND) && <LatePunches />}
     </>
   );
 }

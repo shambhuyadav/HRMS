@@ -1,10 +1,11 @@
-// The increments page: its cycles, cases, off-cycle change and salary sections, each shown to its own grants.
+// The increments page: its cycles, cycle assignment rules, cases, off-cycle change and salary sections, each shown to its own grants.
 
 import { useState } from 'react';
 import { LoadingLine } from '@/components/loading-line';
 import { useSession } from '../../session';
 import { NotPermitted, Section } from '../../ui';
 import { CasesSection } from './cases';
+import { CycleRulesSection } from './cycle-rules';
 import { CyclesSection } from './cycles';
 import { OffCycleSection } from './off-cycle';
 import { SalaryPanel } from './salary';
@@ -37,6 +38,8 @@ export function IncrementsPage() {
     <>
       <h1>Increments and salary</h1>
       {can(CYCLE_MANAGE) && <CyclesSection companyWide={companyWide} />}
+      {/* FR-091 (I-95): group rules are company configuration, managed from a company-wide role only (the server refuses others). */}
+      {can(CYCLE_MANAGE) && companyWide && <CycleRulesSection />}
       {canReadCases ? (
         <CasesSection onShowSalary={salaryPanel ? showSalary : undefined} />
       ) : (

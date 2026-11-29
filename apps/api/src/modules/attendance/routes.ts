@@ -5,6 +5,7 @@ import { requireAccess } from '../../http/guard.js';
 import { BULK_KINDS } from '../bulk/kinds.js';
 import { enqueueBulkJob } from '../bulk/service.js';
 import { attendanceDashboard, attendanceDashboardList, DASHBOARD_LISTS, DASHBOARD_MAX_DEPARTMENTS, type DashboardListQuery, type DashboardQuery } from './dashboard.js';
+import { LATE_PUNCH_PAGE_DEFAULT, LATE_PUNCH_PAGE_MAX, type LatePunchQuery, listLatePunches, resolveLatePunch } from './late-punches.js';
 import {
   amendmentLog,
   amendRecord,
@@ -175,6 +176,49 @@ export async function attendanceRoutes(app: FastifyInstance, opts: { db: Databas
     await withTransaction(db, (tx) => amendRecord(tx, grant, id, request.body as { expectedVersion: number; status: string; reason: string }));
     return { id, status: (request.body as { status: string }).status, amended: true };
   });
+
+  // BR-037 (I-96 item 2; late-punches.ts): punches stored after a processed payroll used their day, queued when processing skips
+  // the day. The attendance amendment duty reads the queue over its row scope and resolves each entry in the open period.
+  app.get(
+    '/attendance/late-punches',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            state: { type: 'string', enum: ['OPEN', 'RESOLVED'] },
+            page: { type: 'integer', minimum: 1, default: 1 },
+            pageSize: { type: 'integer', minimum: 1, maximum: LATE_PUNCH_PAGE_MAX, default: LATE_PUNCH_PAGE_DEFAULT },
+          },
+        },
+      },
+    },
+    async (request) => {
+      const grant = await requireAccess(db, request, 'attendance', 'amend', ['operational']);
+      return listLatePunches(db, grant, request.query as LatePunchQuery);
+    },
+  );
+
+  app.post(
+    '/attendance/late-punches/:id/resolve',
+    {
+      schema: {
+        params: idParams,
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['expectedVersion', 'reason'],
+          properties: { expectedVersion: { type: 'integer', minimum: 1 }, reason: { type: 'string', minLength: 1, maxLength: 1000, pattern: '\\S' } },
+        },
+      },
+    },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      const grant = await requireAccess(db, request, 'attendance', 'amend', ['operational'], { requireAll: true, recordKey: id });
+      return withTransaction(db, (tx) => resolveLatePunch(tx, grant, id, request.body as { expectedVersion: number; reason: string }));
+    },
+  );
 
   app.get('/attendance/records/:id/amendments', { schema: { params: idParams } }, async (request) => {
     const { id } = request.params as { id: string };

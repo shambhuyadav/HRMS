@@ -365,11 +365,18 @@ async function correctionTarget(tx: Queryable, companyId: string, historyId: str
 
 /**
  * What must hold when a correction is proposed and again when it applies. The BRD says a correction supersedes and that
- * "Existing locked payroll is preserved; retroactive difference creates an approved arrears case" (DF15). No arrears case
- * exists yet (FR-035 waits on the owner), so a correction that reaches a processed record is refused: nothing processed changes,
- * and a change from a later date stays an ordinary off-cycle case. Two technical choices the BRD does not state (docs/03): only
- * the latest change is corrected, which keeps the chain simple; and a period a live run has calculated is refused, since
- * processing it would otherwise freeze the amount being corrected, so the correction would be lost.
+ * "Existing locked payroll is preserved; retroactive difference creates an approved arrears case" (DF15). Arrears cases exist
+ * since 6 Nov 2026 (I-79; 0205, 0206), so a correction that reaches processed payroll goes the way a new increment dated inside
+ * it goes (I-95, decided under owner delegation): the processed run is never touched, and once the correction applies its new
+ * arrangement is an arrears candidate for each processed record it covers (payroll-adjustments/arrears.ts), raised and decided
+ * independently. A correction that lowers pay gives a negative arrear, recovered on the valuation policy's recovery deduction.
+ * One correction stays refused (PAYROLL_PROCESSED): a later date than the change it corrects, once payroll has been processed
+ * from that change's date. The processed days would go back to the earlier salary, which those records were partly calculated
+ * from, and an arrears case values a revision only over days a record valued on another arrangement (0130 refuses a revision
+ * the record was calculated from). The way there is a correction back to the earlier amount from the same date, then an
+ * off-cycle change from the later date. Two technical choices the BRD does not state (docs/03): only the latest change is
+ * corrected, which keeps the chain simple; and a period a live run has calculated is refused, since processing it would
+ * otherwise freeze the amount being corrected, so the correction would be lost.
  */
 async function assertCorrectable(tx: Queryable, companyId: string, t: CorrectionTarget, effectiveDate: string): Promise<void> {
   if (t.superseded) throw new HttpError(409, 'ALREADY_CORRECTED', 'This change has already been corrected; correct the correction instead');
@@ -385,8 +392,15 @@ async function assertCorrectable(tx: Queryable, companyId: string, t: Correction
       [companyId, t.employee_id, t.effective_date, effectiveDate],
     )
   ).rows[0]!;
-  if (payroll.processed_through) {
-    throw new HttpError(409, 'PAYROLL_PROCESSED', 'Payroll has been processed for this period and is never changed; a change from a later date is an off-cycle case', { processedThrough: payroll.processed_through });
+  // The records found reach the earlier of the two dates; with a later corrected date, that is the corrected change's own date.
+  const movesProcessedDaysBack = payroll.processed_through !== null && effectiveDate > t.effective_date;
+  if (movesProcessedDaysBack) {
+    throw new HttpError(
+      409,
+      'PAYROLL_PROCESSED',
+      'Payroll has been processed from the date of this change and processed payroll never changes; correct it from that date or earlier (the difference becomes an arrears case), and make a change from a later date an off-cycle case',
+      { processedThrough: payroll.processed_through },
+    );
   }
   if (payroll.in_progress) throw new HttpError(409, 'PAYROLL_IN_PROGRESS', 'A payroll run has calculated this period; revise or cancel that run first');
 }

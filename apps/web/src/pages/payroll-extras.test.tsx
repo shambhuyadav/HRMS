@@ -180,19 +180,27 @@ describe('payroll inputs and reports screens (CL-074 to CL-119)', () => {
     expect(screen.queryByText('Upload TDS challans')).toBeNull();
   });
 
-  it('CL-084 CL-085: shows that the tax projection does not read the recorded inputs, and offers the uploads to the import key only', async () => {
+  it('CL-084 CL-085: shows how the recorded inputs reach the tax projection, and offers the uploads to the import key only', async () => {
     session.permissions = ['payroll_tax_input.read.amount'];
     serve({
       'GET /v1/payroll-extras/tax-inputs': [
         200,
         {
-          tdsProjection: { status: 'NOT_FED', reason: 'These values change no tax until it does.' },
-          items: [{ employeeId: 'e1', employeeCode: 'E1', employeeName: 'Asha Rao', perquisites: [{ month: '2026-05', perquisiteType: 'MOTOR_CAR', value: '2400.50', revision: 1 }], pastSalary: [] }],
+          tdsProjection: { status: 'FED_WHEN_APPROVED', reason: 'Only approved values feed the TDS projection.' },
+          items: [
+            {
+              employeeId: 'e1',
+              employeeCode: 'E1',
+              employeeName: 'Asha Rao',
+              perquisites: [{ month: '2026-05', perquisiteType: 'MOTOR_CAR', value: '2400.50', revision: 1, approval: 'APPROVED', inTax: { revision: 1, value: '2400.50' } }],
+              pastSalary: [],
+            },
+          ],
         },
       ],
     });
     show(TaxInputsPage);
-    expect((await screen.findByRole('note')).textContent).toContain('Tax projection: not fed. These values change no tax until it does.');
+    expect((await screen.findByRole('note')).textContent).toContain('Tax projection: fed when approved. Only approved values feed the TDS projection.');
     expect(within(screen.getByRole('table', { name: 'Recorded inputs' })).getByText(/May 2026 motor car 2,400.50/)).toBeTruthy();
     expect(screen.queryByText('Upload perquisites')).toBeNull();
     cleanup();

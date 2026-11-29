@@ -246,7 +246,8 @@ Full steps are in `deploy/README.md` "Backups".
 |---|---|
 | Off-server backups | code ready; waiting for the bucket and link file (section 6) |
 | Bigger server | 1 GB is slow (Keycloak about 7 minutes to start, scanner swapped out). README asks for 4 GB or more |
-| Email (SMTP) | off until account details are given (`deploy/README.md` "Email notifications") |
+| Email (SMTP) | **On since 29 Nov 2026, test addresses only** (Brevo `smtp-relay.brevo.com:587`, login and key in `D:\Oracle server\brevo-smtp-key.txt`, key on the server in `/etc/hrms/smtp-password`; server IP 92.4.83.167 approved in Brevo). Brevo accepts every message but none has arrived yet: the sender must be verified in Brevo (Senders) or its domain authenticated. Then remove `EMAIL_TEST_RECIPIENTS` to open email to everyone, and publish email rules (two administrators). Replace the SMTP key that was pasted in chat |
+| Password recovery (FR-001) | **On since 29 Nov 2026**: "Forgot Password?" emails a link through the same Brevo account; the reset asks for the authenticator code before a new password. `deploy/scripts/verify-password-reset.mjs` passed on live (15 checks). Reset emails arrive once Brevo delivers |
 | Statutory packs (tax, PF, ESIC, PT, Form 16) | drafts built and **switched off**; a CA must check each against the law, then a second person activates it |
 | Test accounts and dummy data | owner chose to clear them **just before go-live**, with a backup first. The records can't be deleted (audit), only deactivated |
 | Own domain | currently a free duckdns.org name |

@@ -6,6 +6,7 @@ const REFUSALS: Readonly<Record<string, string>> = {
   STALE_VERSION: 'This changed since you opened it. It has been reloaded; review it and try again.',
   INVALID_STATE: 'This has already been done. The list has been reloaded.',
   MAPPING_NOT_APPROVED: 'Activation needs an approved mapping revision that is in force.',
+  PREVIEW_REQUIRED: 'This needs a passing preview of the mapping revision first: run a preview of that revision in Field Mapping, with samples that all map.',
   SELF_APPROVAL: 'Whoever wrote a mapping revision cannot approve it; someone else must.',
   OVERLAPPING_PERIOD: 'This overlaps an existing period for the same identity, employee or profile. A revision must start after the one in force; a link needs a free period.',
   INVALID_PERIOD: 'The dates do not fit: an end must be after the start, and a move must fall inside the link’s period.',

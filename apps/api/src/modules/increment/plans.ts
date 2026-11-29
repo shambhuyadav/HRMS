@@ -1,5 +1,6 @@
 // Employee cycle assignment and review-date overrides (DF15; FR-091; DB102; C4). An employee follows the cycle of their
-// plan on a date; an employee without a plan follows the company-default cycle in force (FR-091 company rule). An
+// plan on a date; an employee without a plan follows the group rule that matches them then, else the company-default cycle in
+// force (FR-091 company/group rules; group-rules.ts, I-95). An
 // authorised HR user proposes, with a private reason, either an assignment to another cycle from a date or an override
 // of the employee's next review date; a different eligible user decides with a reason; neither the proposer nor the
 // employee concerned can decide, and nobody proposes for their own plan. An approved change is a new plan revision:
@@ -12,7 +13,8 @@ import { HttpError, notFound } from '../../http/errors.js';
 import { reassertAccess } from '../../http/guard.js';
 import { type AccessGrant, canAccessEmployee, employeeScopePredicate, SqlParams } from '../access/authorize.js';
 import { isDate } from './cycles.js';
-import { companyDefaultOn, currentPlan, lockEmployeePlan, nextReview, occurrencesOf, type PlanRow } from './schedule.js';
+import { ruleCycleOn } from './group-rules.js';
+import { currentPlan, lockEmployeePlan, nextReview, occurrencesOf, type PlanRow } from './schedule.js';
 
 export type PlanChangeKind = 'ASSIGN_CYCLE' | 'REVIEW_DATE_OVERRIDE';
 
@@ -74,8 +76,11 @@ async function validateAssignment(tx: Queryable, companyId: string, employeeId: 
       )
     ).rows[0]!.d;
     if (review) throw new HttpError(409, 'PLAN_CHANGE_CONFLICT', `A review under the current cycle takes effect on ${review}; the new assignment must start after it`);
-  } else if ((await companyDefaultOn(tx, companyId, effectiveFrom))?.code === code) {
-    throw new HttpError(422, 'NO_CHANGE', 'The employee already follows this cycle as the company default');
+  } else {
+    const followed = await ruleCycleOn(tx, companyId, employeeId, effectiveFrom);
+    if (followed?.code === code) {
+      throw new HttpError(422, 'NO_CHANGE', followed.source === 'GROUP_RULE' ? 'The employee already follows this cycle by a group rule' : 'The employee already follows this cycle as the company default');
+    }
   }
   const next = nextReview(await occurrencesOf(tx, companyId, employeeId, code, effectiveFrom), undefined, effectiveFrom);
   if (!next) throw new HttpError(422, 'NO_UPCOMING_OCCURRENCE', 'The cycle has no upcoming review for this employee');
@@ -90,7 +95,7 @@ async function validateAssignment(tx: Queryable, companyId: string, employeeId: 
 async function validateOverride(tx: Queryable, companyId: string, employeeId: string, plan: PlanRow | undefined, overrideDate: string | undefined, today: string): Promise<Override> {
   if (!overrideDate) throw ruleViolation('An override needs the new review date');
   if (!isDate(overrideDate)) throw new HttpError(400, 'INVALID_VALUE', 'A date or time value is invalid');
-  const code = plan?.cycle_code ?? (await companyDefaultOn(tx, companyId, today))?.code;
+  const code = plan?.cycle_code ?? (await ruleCycleOn(tx, companyId, employeeId, today))?.code;
   if (!code) throw new HttpError(422, 'NO_CYCLE', 'The employee is not on any increment cycle');
   const from = planStart(plan, today);
   const next = nextReview(await occurrencesOf(tx, companyId, employeeId, code, from), plan, from);
@@ -324,7 +329,8 @@ const changeColumns = (withReason: boolean) => `x.id, x.employee_id as "employee
   x.decided_by as "decidedBy", x.decided_at as "decidedAt", x.result_plan_id as "planId"${withReason ? ', x.reason, x.decision_reason as "decisionReason"' : ''}`;
 
 /**
- * The employee's plan: the cycle followed, the next review (with any approved override), every plan revision kept
+ * The employee's plan: the cycle followed and where it comes from (the plan, a group rule, or the company default; GET
+ * /employees/:id/increment-cycle explains any date), the next review (with any approved override), every plan revision kept
  * (closed and superseded ones included) and every change proposal. Reasons need the increment reason grant (DF02).
  */
 export async function employeePlan(db: Queryable, grant: AccessGrant, employeeId: string) {
@@ -332,7 +338,8 @@ export async function employeePlan(db: Queryable, grant: AccessGrant, employeeId
   const withReason = grant.allowedFieldGroups.includes('reason');
   const today = grant.businessDate;
   const plan = await currentPlan(db, grant.companyId, employeeId);
-  const code = plan?.cycle_code ?? (await companyDefaultOn(db, grant.companyId, today))?.code ?? null;
+  const followed = plan ? undefined : await ruleCycleOn(db, grant.companyId, employeeId, today);
+  const code = plan?.cycle_code ?? followed?.code ?? null;
   const from = planStart(plan, today);
   const next = code ? nextReview(await occurrencesOf(db, grant.companyId, employeeId, code, from), plan, from) : null;
   const revisions = await db.query(
@@ -356,7 +363,8 @@ export async function employeePlan(db: Queryable, grant: AccessGrant, employeeId
   return {
     employeeId,
     cycleCode: code,
-    assignment: plan ? 'PLAN' : code ? 'COMPANY_DEFAULT' : null,
+    assignment: plan ? 'PLAN' : (followed?.source ?? null),
+    groupRuleId: followed?.ruleId ?? null,
     nextReview: next
       ? { occurrence: next.next.key, scheduledDate: next.next.scheduledDate, effectiveDate: next.next.effectiveDate, overridden: next.next.overridden }
       : null,

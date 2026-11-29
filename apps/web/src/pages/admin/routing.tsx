@@ -14,11 +14,46 @@ import { Badge, Empty, ErrorNote, Notice, Section } from '../../ui';
 // Reviewer routing (DF03): each kind's steps and the explicit HR fallback list.
 // ---------------------------------------------------------------------------------------------------------
 
+/**
+ * A listed reviewer. FR-003 "reviewer assignments with start/end dates" (decision I-98): an entry is on the list from its first day
+ * until the day before `effectiveTo`, and the server says whether routing uses it today. Absent from a server that predates them.
+ */
+interface FallbackReviewer {
+  userId: string;
+  accountKey: string;
+  priority: number;
+  eligible: boolean;
+  effectiveFrom?: string;
+  effectiveTo?: string | null;
+  periodStatus?: 'IN_FORCE' | 'STARTS_LATER' | 'ENDED';
+}
+
 interface RoutingKind {
   kind: string;
   routingKind: string | null;
   steps: { sequence: number; permission: string; selectionRule: string; conditionCode: string | null }[];
-  fallbackReviewers: { userId: string; accountKey: string; priority: number; eligible: boolean }[];
+  fallbackReviewers: FallbackReviewer[];
+}
+
+/** An entry's period, when it is not simply on the list from the past with no end. */
+function periodNote(r: FallbackReviewer): string {
+  if (r.periodStatus === 'STARTS_LATER' && r.effectiveFrom) return ` (on the list from ${formatDate(r.effectiveFrom)})`;
+  if (r.periodStatus === 'ENDED' && r.effectiveTo) return ` (off the list since ${formatDate(r.effectiveTo)})`;
+  if (r.effectiveTo) return ` (off the list from ${formatDate(r.effectiveTo)})`;
+  return '';
+}
+
+/** Red for a reviewer who can no longer decide, grey for one routing does not use today, green otherwise. */
+function reviewerTone(r: FallbackReviewer): 'good' | 'bad' | 'neutral' {
+  if (!r.eligible) return 'bad';
+  if (r.periodStatus === 'STARTS_LATER' || r.periodStatus === 'ENDED') return 'neutral';
+  return 'good';
+}
+
+/** The dates typed for a reviewer in the editor; blank means "as stored" for the start and "no end" for the end. */
+interface TypedPeriod {
+  from: string;
+  to: string;
 }
 
 function FallbackEditor({ kind, current, onSaved }: { kind: string; current: RoutingKind['fallbackReviewers']; onSaved: () => void }) {
@@ -27,29 +62,71 @@ function FallbackEditor({ kind, current, onSaved }: { kind: string; current: Rou
     queryFn: () => api<{ items: { userId: string; accountKey: string; employeeCode: string | null; displayName: string | null }[] }>(`/v1/workflows/${kind}/candidates`),
   });
   const [selected, setSelected] = useState<string[]>(current.filter((r) => r.eligible).map((r) => r.userId));
+  const stored = (userId: string) => current.find((r) => r.userId === userId);
+  const [periods, setPeriods] = useState<Record<string, TypedPeriod>>(() =>
+    Object.fromEntries(current.map((r) => [r.userId, { from: r.effectiveFrom ?? '', to: r.effectiveTo ?? '' }])),
+  );
+  const periodOf = (userId: string): TypedPeriod => periods[userId] ?? { from: '', to: '' };
+  /** Only the dates the person changed are sent; the server keeps a listed entry's own and starts a new one today. */
+  const datesToSend = (userId: string) => {
+    const typed = periodOf(userId);
+    const entry = stored(userId);
+    const fromChanged = typed.from !== '' && typed.from !== (entry?.effectiveFrom ?? '');
+    const toChanged = typed.to !== (entry?.effectiveTo ?? '');
+    return { ...(fromChanged ? { effectiveFrom: typed.from } : {}), ...(toChanged ? { effectiveTo: typed.to === '' ? null : typed.to } : {}) };
+  };
   const save = useMutation({
-    mutationFn: () => api(`/v1/workflows/${kind}/fallback-reviewers`, { method: 'PUT', body: { reviewers: selected.map((userId, i) => ({ userId, priority: i + 1 })) } }),
+    mutationFn: () =>
+      api(`/v1/workflows/${kind}/fallback-reviewers`, { method: 'PUT', body: { reviewers: selected.map((userId, i) => ({ userId, priority: i + 1, ...datesToSend(userId) })) } }),
     onSuccess: onSaved,
   });
   const toggle = (id: string) => setSelected(selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
+  const setPeriod = (userId: string, change: Partial<TypedPeriod>) => setPeriods({ ...periods, [userId]: { ...periodOf(userId), ...change } });
   return (
     <div className="flex flex-col gap-3">
       {candidates.data?.items.length === 0 && <Empty>Nobody currently holds the decision permission for this kind.</Empty>}
-      {candidates.data?.items.map((c) => (
-        <CheckField key={c.userId}>
-          <input type="checkbox" checked={selected.includes(c.userId)} onChange={() => toggle(c.userId)} /> {c.displayName ?? c.accountKey}{' '}
-          <Hint as="span">
-            {c.accountKey}
-            {selected.includes(c.userId) ? ` · priority ${selected.indexOf(c.userId) + 1}` : ''}
-          </Hint>
-        </CheckField>
-      ))}
+      {candidates.data?.items.map((c) => {
+        const name = c.displayName ?? c.accountKey;
+        const ticked = selected.includes(c.userId);
+        return (
+          <div key={c.userId} className="flex flex-col gap-1">
+            <CheckField>
+              <input type="checkbox" checked={ticked} onChange={() => toggle(c.userId)} /> {name}{' '}
+              <Hint as="span">
+                {c.accountKey}
+                {ticked ? ` · priority ${selected.indexOf(c.userId) + 1}` : ''}
+              </Hint>
+            </CheckField>
+            {ticked && (
+              <ButtonRow>
+                <Input
+                  type="date"
+                  className="w-auto"
+                  aria-label={`On the list from (${name})`}
+                  value={periodOf(c.userId).from}
+                  onChange={(e) => setPeriod(c.userId, { from: e.target.value })}
+                />
+                <Input
+                  type="date"
+                  className="w-auto"
+                  aria-label={`Off the list from (${name})`}
+                  value={periodOf(c.userId).to}
+                  onChange={(e) => setPeriod(c.userId, { to: e.target.value })}
+                />
+              </ButtonRow>
+            )}
+          </div>
+        );
+      })}
       <ButtonRow>
         <Button type="button" disabled={save.isPending} onClick={() => save.mutate()}>
           Save list
         </Button>
       </ButtonRow>
-      <Hint>Priority follows the order in which reviewers are ticked.</Hint>
+      <Hint>
+        Priority follows the order in which reviewers are ticked. A reviewer is used from the first date (today when left blank) until the day before the second (no end when
+        left blank); requests are routed to the reviewers on the list on the day they are submitted.
+      </Hint>
       <ErrorNote error={save.error ?? candidates.error} />
     </div>
   );
@@ -233,9 +310,10 @@ function ReviewerRouting() {
                   {k.fallbackReviewers.length === 0
                     ? 'none'
                     : k.fallbackReviewers.map((r) => (
-                        <Badge key={r.userId} tone={r.eligible ? 'good' : 'bad'}>
+                        <Badge key={r.userId} tone={reviewerTone(r)}>
                           {r.priority}. <ReviewerName kind={k.kind} userId={r.userId} accountKey={r.accountKey} />
                           {r.eligible ? '' : ' (no longer eligible)'}
+                          {periodNote(r)}
                         </Badge>
                       ))}
                 </div>

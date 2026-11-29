@@ -28,7 +28,7 @@ import { newScope, positiveIntFromEnv, runInScope, type StatementBudget } from '
 import type { Queryable } from '../db/queryable.js';
 import type { Database } from '../db/transaction.js';
 import type { ProviderRegistry } from '../modules/biometric/routes.js';
-import { runSync } from '../modules/biometric/sync.js';
+import { DEFAULT_RETRY_DELAYS_MS, runSync } from '../modules/biometric/sync.js';
 import { failureCode, RETRY_MINUTES } from '../modules/bulk/retry.js';
 import { runBulkJobs } from '../modules/bulk/service.js';
 import type { EmailChannel } from '../mail/config.js';
@@ -57,6 +57,8 @@ export interface SchedulerDeps {
   settings?: WorkerSettings;
   /** FR-085 email channel (mail/config.ts emailChannelFromEnv); absent or OFF: nothing is sent and open emails are settled SUPPRESSED. */
   email?: EmailChannel | null;
+  /** The waits before a scheduled biometric fetch retries a page; DF09's 1, 5 and 15 minutes (DEFAULT_RETRY_DELAYS_MS) when absent. */
+  biometricRetryDelaysMs?: readonly number[];
 }
 
 /**
@@ -251,6 +253,7 @@ function dueRuns(deps: SchedulerDeps, c: Company, profiles: BiometricProfile[], 
     runs.push(run('REMINDERS', reminders, true));
   }
   if (c.local_hour >= 9) runs.push(run('CELEBRATIONS', () => runCelebrations(db, c.id, c.local_date), true));
+  const retryDelaysMs = deps.biometricRetryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   for (const p of profiles) {
     const provider = deps.providers.get(p.code);
     if (!provider) continue; // no adapter: nothing runs (DF13)
@@ -261,7 +264,7 @@ function dueRuns(deps: SchedulerDeps, c: Company, profiles: BiometricProfile[], 
       code: 'BIOMETRIC_FETCH',
       label: `BIOMETRIC:${p.code}`,
       companyId: c.id,
-      work: () => runSync(db, { companyId: c.id, profileId: p.id, actorUserId: deps.systemUserId, windowStart, windowEnd: at }, provider),
+      work: () => runSync(db, { companyId: c.id, profileId: p.id, actorUserId: deps.systemUserId, windowStart, windowEnd: at }, provider, retryDelaysMs),
     });
     if (c.local_hour >= 2) {
       runs.push({
@@ -269,7 +272,7 @@ function dueRuns(deps: SchedulerDeps, c: Company, profiles: BiometricProfile[], 
         code: 'BIOMETRIC_LOOKBACK',
         label: `BIOMETRIC_LOOKBACK:${p.code}`,
         companyId: c.id,
-        work: () => runSync(db, { companyId: c.id, profileId: p.id, actorUserId: deps.systemUserId, windowStart: new Date(at.getTime() - LOOKBACK_DAYS * 86_400_000), windowEnd: at }, provider),
+        work: () => runSync(db, { companyId: c.id, profileId: p.id, actorUserId: deps.systemUserId, windowStart: new Date(at.getTime() - LOOKBACK_DAYS * 86_400_000), windowEnd: at }, provider, retryDelaysMs),
       });
     }
   }

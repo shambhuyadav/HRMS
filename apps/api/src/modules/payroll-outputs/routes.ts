@@ -9,6 +9,7 @@ import { type Database, withTransaction } from '../../db/transaction.js';
 import { requireAccess } from '../../http/guard.js';
 import { downloadHeaders, type FileStore } from '../../storage/files.js';
 import type { ScanProvider } from '../../storage/scan.js';
+import { salaryJv } from '../payroll-extras/jv.js';
 import {
   activateTemplate,
   authorizeManifest,
@@ -54,7 +55,7 @@ import {
   withdrawOwnLoan,
 } from './loans.js';
 import { listRunOutputs, outputFile, ownHoldStatus, ownHoldStatusDetail, ownPayslipFile, ownPayslips, previewPayslip, publishRunPayslips, reissuePayslip } from './payslips.js';
-import { comparisonReport, disbursementReport, journalVoucher, payrollRegister, statutoryOutput, statutoryOutputs, statutoryRegister, tdsRegister } from './reports.js';
+import { comparisonReport, disbursementReport, payrollRegister, statutoryOutput, statutoryOutputs, statutoryRegister, tdsRegister } from './reports.js';
 
 const uuid = { type: 'string', format: 'uuid' } as const;
 const idParams = { type: 'object', required: ['id'], properties: { id: uuid } } as const;
@@ -576,10 +577,12 @@ export async function payrollOutputsRoutes(app: FastifyInstance, opts: { db: Dat
     return comparisonReport(db, await report(request, id), id);
   });
 
+  // FR-038 JV: the run's salary journal voucher (payroll-extras/jv.ts, CL-097), the same voucher and grant as GET
+  // /v1/payroll-extras/runs/:id/salary-jv. This route once answered a placeholder NOT_CONFIGURED although the voucher was built; it is
+  // kept, now answering the real voucher, so its callers keep working (gap fixes of 29 Nov 2026, docs/03 I-97 item 1).
   app.get('/payroll-outputs/runs/:id/journal', { schema: { params: idParams } }, async (request) => {
     const { id } = request.params as { id: string };
-    await report(request, id);
-    return journalVoucher();
+    return salaryJv(db, await report(request, id), id);
   });
 
   app.get('/payroll-outputs/statutory-outputs', async (request) => {

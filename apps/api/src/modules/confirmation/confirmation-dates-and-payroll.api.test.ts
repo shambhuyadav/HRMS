@@ -1,6 +1,7 @@
 // Two acceptance conditions of the confirmation decision that no other test proves:
 //   BR-030 "Actual confirmation cannot precede joining date": the API refuses such a decision and changes nothing, and the
-//          database itself refuses a case or an employee record dated before joining, so no other write path can store one.
+//          database itself refuses a case, an employee record or a confirmation history row dated before joining, so no other
+//          write path can store one.
 //   FR-081 "payroll eligibility does not change unless separately configured and approved": the same employee is included in
 //          payroll, on the same pay basis and with the same result, on probation and after the approved confirmation.
 // Synthetic data only.
@@ -147,6 +148,33 @@ describe('the actual confirmation date is never before joining (BR-030)', () => 
     }
     expect(await caseOf(caseId)).toMatchObject({ state: 'OPEN', actualConfirmationDate: null });
     expect(await employeeOf(employeeId)).toMatchObject({ status: 'ACTIVE_PROBATION', confirmationDate: null });
+  });
+
+  it('BR-030: the database refuses a confirmation history row (confirmation_action) whose actual date is before joining (0345)', async () => {
+    const employeeId = await probationer(JOINING_DATE);
+    const caseId = await openCase(employeeId);
+    // Confirmed on the joining day itself through the approved decision: the history row the service writes passes the guard.
+    await confirmThroughApprovedDecision(employeeId, caseId, JOINING_DATE);
+    const confirmed = await h.one<{ approval_decision_id: string; prior_due_date: string; new_due_date: string; actual_confirmation_date: string }>(
+      `select approval_decision_id, to_char(prior_due_date, 'YYYY-MM-DD') as prior_due_date, to_char(new_due_date, 'YYYY-MM-DD') as new_due_date,
+              to_char(actual_confirmation_date, 'YYYY-MM-DD') as actual_confirmation_date
+         from confirmation_action where confirmation_id = $1 and action = 'CONFIRMED'`,
+      [caseId],
+    );
+    expect(confirmed.actual_confirmation_date).toBe(JOINING_DATE);
+
+    // The same CONFIRMED row written directly, outside the service, with only its actual date chosen.
+    const recordDirectly = (actualDate: string) =>
+      h.db.query(
+        `insert into confirmation_action (company_id, confirmation_id, employee_id, approval_decision_id, action, prior_due_date, new_due_date, actual_confirmation_date, reason)
+         values ($1, $2, $3, $4, 'CONFIRMED', $5, $6, $7, 'Direct write (synthetic)')`,
+        [A.id, caseId, employeeId, confirmed.approval_decision_id, confirmed.prior_due_date, confirmed.new_due_date, actualDate],
+      );
+    await expect(recordDirectly(DAY_BEFORE_JOINING)).rejects.toMatchObject({ code: '23514', constraint: 'confirmation_action_not_before_joining', table: 'confirmation_action' });
+    // Dated on the joining day, the same row gets past the date guard and stops only at "one action per decision" (a unique key, 23505),
+    // so the date is all the guard refused.
+    await expect(recordDirectly(JOINING_DATE)).rejects.toMatchObject({ code: '23505' });
+    expect(await actionRowsOf(caseId)).toBe(1);
   });
 });
 

@@ -69,6 +69,13 @@ async function setupProfile(code: string, fields: object[], opts: { dedupeStrate
   return { profileId: p.id as string, mappingId: m.json().mappingRevisionId as string };
 }
 
+/** BR-035 (I-96 item 3): a passing safe preview of the revision, which its approval and its profile's activation need. */
+const A_SAMPLE = aRecord('SAMPLE-1', '2026-03-02T09:00:00+05:30', '0', 'sample-1');
+async function passPreview(mappingId: string, sample: unknown = A_SAMPLE) {
+  const res = await h.call(admin, 'POST', `/v1/biometric/mappings/${mappingId}/preview`, { records: [sample] });
+  expect(res.json(), res.body).toMatchObject({ passed: true });
+}
+
 const sync = (profileId: string, provider: BiometricProvider, windowStart = '2026-03-02T00:00:00Z', windowEnd = '2026-03-03T00:00:00Z') =>
   runSync(h.pool, { companyId: A.id, profileId, actorUserId: admin.user, windowStart: new Date(windowStart), windowEnd: new Date(windowEnd) }, provider, [0, 0]);
 
@@ -156,6 +163,7 @@ describe('fetch, replay and quarantine (FR-087, BR-036, BR-037, ZT24)', () => {
   beforeAll(async () => {
     const p = await setupProfile('GAMMA', A_FIELDS, { dedupeStrategy: 'PROVIDER_EVENT_KEY', timestampRule: 'ISO_WITH_OFFSET' });
     profileId = p.profileId;
+    await passPreview(p.mappingId);
     expect((await h.call(admin, 'POST', `/v1/biometric/mappings/${p.mappingId}/approve`)).statusCode).toBe(403); // author
     expect((await h.call(admin2, 'POST', `/v1/biometric/mappings/${p.mappingId}/approve`)).statusCode).toBe(200);
     expect((await h.call(admin, 'POST', `/v1/biometric/profiles/${profileId}/activate`)).statusCode).toBe(200);
@@ -237,6 +245,7 @@ describe('fetch, replay and quarantine (FR-087, BR-036, BR-037, ZT24)', () => {
 describe('a run under a request deadline (docs/09 §8.2): it always ends, so the profile can run again', () => {
   const activeProfile = async (code: string) => {
     const p = await setupProfile(code, A_FIELDS, { dedupeStrategy: 'PROVIDER_EVENT_KEY', timestampRule: 'ISO_WITH_OFFSET' });
+    await passPreview(p.mappingId);
     expect((await h.call(admin2, 'POST', `/v1/biometric/mappings/${p.mappingId}/approve`)).statusCode).toBe(200);
     expect((await h.call(admin, 'POST', `/v1/biometric/profiles/${p.profileId}/activate`)).statusCode).toBe(200);
     return p.profileId;
@@ -306,6 +315,7 @@ describe('time normalisation and no false absence (BR-036, DF09)', () => {
       ],
       { dedupeStrategy: 'FINGERPRINT', timestampRule: 'LOCAL_IN_PROVIDER_ZONE', timezone: 'America/New_York' },
     );
+    await passPreview(p.mappingId, { u: 'SAMPLE-1', t: '2026-03-02 09:00:00', d: 'in' });
     await h.call(admin2, 'POST', `/v1/biometric/mappings/${p.mappingId}/approve`);
     await h.call(admin, 'POST', `/v1/biometric/profiles/${p.profileId}/activate`);
     await h.call(admin, 'POST', `/v1/biometric/profiles/${p.profileId}/links`, { externalEmployeeKey: 'NY-1', employeeId: e1.id, effectiveFrom: '2026-01-01T00:00:00Z' });
@@ -323,6 +333,7 @@ describe('time normalisation and no false absence (BR-036, DF09)', () => {
     await h.setStatus(A, worker.id, 'ACTIVE_CONFIRMED');
     await h.call(hr, 'POST', `/v1/employees/${worker.id}/shift`, { shiftId: shift.id, effectiveFrom: '2026-01-05' });
     const p = await setupProfile('EPSILON', A_FIELDS, { dedupeStrategy: 'PROVIDER_EVENT_KEY', timestampRule: 'ISO_WITH_OFFSET' });
+    await passPreview(p.mappingId);
     await h.call(admin2, 'POST', `/v1/biometric/mappings/${p.mappingId}/approve`);
     await h.call(admin, 'POST', `/v1/biometric/profiles/${p.profileId}/activate`);
     await h.call(admin, 'POST', `/v1/biometric/profiles/${p.profileId}/links`, { externalEmployeeKey: 'W-1', employeeId: worker.id, effectiveFrom: '2026-01-01T00:00:00Z' });

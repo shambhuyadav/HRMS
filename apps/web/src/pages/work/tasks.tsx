@@ -343,8 +343,110 @@ function receiptWords(l: ClaimLine): string {
   return receiptReleased(l) ? 'attached' : 'waiting for the malware scan';
 }
 
+/** A line's flags in words ("over limit, late submission"), or a dash for none. */
+function flagWords(l: ClaimLine): string {
+  if (l.exceptionFlags.length === 0) return '—';
+  return l.exceptionFlags.map((flag) => flag.toLowerCase().replace(/_/g, ' ')).join(', ');
+}
+
 /** The claim's earlier revisions, a muted list under its purpose (the old `ul.hint`). */
 const EARLIER_REVISIONS = 'text-[0.84rem] text-muted-foreground';
+
+/** GET /v1/expense/claims/:id: the summary of a submitted revision. */
+interface RevisionSummary {
+  revision: number;
+  purpose: string | null;
+  claimedTotal: string;
+}
+
+/** GET /v1/expense/claims/:id/revisions: an earlier submitted revision with the lines it was reviewed with. */
+interface EarlierRevision extends RevisionSummary {
+  lines: (ClaimLine & { approvedAmount?: string | null })[];
+}
+
+/**
+ * The claim's earlier revisions (FR-072 "a returned claim retains its submitted evidence"; FR-074; docs/03 I-94 item 1): each one's
+ * total and purpose, and on request the lines it was reviewed with, the amounts decided on them then and their receipts. The lines are
+ * read only when asked for, under the claim's own read rules; a receipt opens through the same released-only receipt route as a
+ * current line's.
+ */
+function EarlierRevisions({ claimId, currency, revisions }: { claimId: string; currency: string; revisions: RevisionSummary[] }) {
+  const { can } = useSession();
+  const [showLines, setShowLines] = useState(false);
+  const history = useQuery({
+    queryKey: ['claim-revisions', claimId],
+    enabled: showLines,
+    queryFn: () => api<{ items: EarlierRevision[] }>(`/v1/expense/claims/${claimId}/revisions`),
+  });
+  const viewReceipt = useMutation({ mutationFn: (lineId: string) => download(`/v1/expense/lines/${lineId}/receipt`) });
+  return (
+    <>
+      <ul className={EARLIER_REVISIONS} aria-label="Earlier revisions">
+        {revisions.map((r) => (
+          <li key={r.revision}>{`Revision ${r.revision}, ${formatAmount(r.claimedTotal, currency)}: ${r.purpose ?? 'purpose not recorded'}`}</li>
+        ))}
+      </ul>
+      <ButtonRow>
+        <Button type="button" variant="outline" size="sm" aria-expanded={showLines} onClick={() => setShowLines(!showLines)}>
+          {showLines ? 'Hide earlier lines' : 'Show earlier lines and receipts'}
+        </Button>
+      </ButtonRow>
+      {showLines &&
+        history.data?.items.map((r) => (
+          <div key={r.revision}>
+            <Hint>{`Revision ${r.revision} as it was reviewed`}</Hint>
+            <Table aria-label={`Lines of revision ${r.revision}`}>
+              <TableHeader>
+                <TableRow>
+                  <TableHead scope="col">#</TableHead>
+                  <TableHead scope="col">Category</TableHead>
+                  <TableHead scope="col">Date</TableHead>
+                  <TableHead scope="col">Merchant</TableHead>
+                  <TableHead scope="col">Claimed</TableHead>
+                  <TableHead scope="col">Approved amount</TableHead>
+                  <TableHead scope="col">Flags</TableHead>
+                  <TableHead scope="col">Receipt</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {r.lines.map((l) => (
+                  <TableRow key={l.id}>
+                    <TableCell>{l.sequence}</TableCell>
+                    <TableCell>{l.category}</TableCell>
+                    <TableCell>{formatDate(l.expenseDate)}</TableCell>
+                    <TableCell>
+                      {l.merchant}
+                      {l.invoiceReference && <HintLine>Invoice {l.invoiceReference}</HintLine>}
+                    </TableCell>
+                    <TableCell>
+                      {formatAmount(l.claimedAmount, currency)}
+                      {l.currency && l.sourceClaimedAmount && <HintLine>{`Paid ${formatAmount(l.sourceClaimedAmount, l.currency)} at ${Number(l.exchangeRate)} ${currency} each`}</HintLine>}
+                    </TableCell>
+                    {/* Decided only when the financial step approved this revision before a later step returned it. */}
+                    <TableCell>{l.approvedAmount ? formatAmount(l.approvedAmount, currency) : 'not decided'}</TableCell>
+                    <TableCell>
+                      {flagWords(l)}
+                      {l.exceptionReason && <HintLine>Claimant: {l.exceptionReason}</HintLine>}
+                      {l.decisionReason && <HintLine>Reviewer: {l.decisionReason}</HintLine>}
+                    </TableCell>
+                    <TableCell>
+                      {receiptWords(l)}{' '}
+                      {l.receiptPresent && receiptReleased(l) && can('expense.view_receipt.receipt') && (
+                        <Button type="button" variant="outline" size="sm" disabled={viewReceipt.isPending} onClick={() => viewReceipt.mutate(l.id)}>
+                          View
+                        </Button>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        ))}
+      <ErrorNote error={history.error ?? viewReceipt.error} />
+    </>
+  );
+}
 
 /**
  * Expense decision (FR-072/073/075, C5). The financial step decides an amount for every line (0..claimed) and needs a
@@ -404,13 +506,8 @@ function ExpenseTask({ task }: { task: Task }) {
       {claim && (
         <>
           <div>{claim.purpose}</div>
-          {claim.revisions && claim.revisions.length > 1 && (
-            <ul className={EARLIER_REVISIONS} aria-label="Earlier revisions">
-              {claim.revisions.slice(0, -1).map((r) => (
-                <li key={r.revision}>{`Revision ${r.revision}, ${formatAmount(r.claimedTotal, claim.currency)}: ${r.purpose ?? 'purpose not recorded'}`}</li>
-              ))}
-            </ul>
-          )}
+          {/* The last submitted revision is the one being decided; the ones before it are earlier. */}
+          {claim.revisions && claim.revisions.length > 1 && <EarlierRevisions claimId={claim.id} currency={claim.currency} revisions={claim.revisions.slice(0, -1)} />}
           <Table>
             <TableHeader>
               <TableRow>
@@ -441,7 +538,7 @@ function ExpenseTask({ task }: { task: Task }) {
                     {l.appliedLimit && <HintLine>Limit {formatAmount(l.appliedLimit, claim.currency)}</HintLine>}
                   </TableCell>
                   <TableCell>
-                    {l.exceptionFlags.length ? l.exceptionFlags.join(', ').toLowerCase().replace(/_/g, ' ') : '—'}
+                    {flagWords(l)}
                     {l.exceptionReason && <HintLine>Claimant: {l.exceptionReason}</HintLine>}
                     {l.decisionReason && <HintLine>Reviewer: {l.decisionReason}</HintLine>}
                   </TableCell>

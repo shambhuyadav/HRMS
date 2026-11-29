@@ -526,6 +526,9 @@ describe('biometric sync failure notices (FR-084, FR-088, DF09, I-60)', () => {
     ).json().id as string;
     const mapping = await h.call(support, 'POST', `/v1/biometric/profiles/${profile}/mappings`, { dedupeStrategy: 'PROVIDER_EVENT_KEY', timestampRule: 'ISO_WITH_OFFSET', effectiveFrom: '2026-01-01T00:00:00Z', fields: FIELDS });
     expect(mapping.statusCode, mapping.body).toBe(201);
+    // BR-035 (docs/03 I-96 item 3): approval and activation need a passing safe preview of the revision.
+    const sample = { emp: { code: 'SAMPLE-1' }, ts: '2026-03-02T09:00:00+05:30', dir: '0', id: 'sample-1' };
+    expect((await h.call(support, 'POST', `/v1/biometric/mappings/${mapping.json().mappingRevisionId}/preview`, { records: [sample] })).json().passed).toBe(true);
     expect((await h.call(approver, 'POST', `/v1/biometric/mappings/${mapping.json().mappingRevisionId}/approve`)).statusCode).toBe(200);
     expect((await h.call(support, 'POST', `/v1/biometric/profiles/${profile}/activate`)).statusCode).toBe(200);
 

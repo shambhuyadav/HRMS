@@ -13,7 +13,7 @@
 // amounts deposited are company payroll figures: the challan read duty (operational) lists the challans, and their amounts and monthly
 // totals only to an assignment that also holds payroll_report.read.amount company-wide; anyone else reads them null (amountsHidden).
 //
-// Link to Form 24Q: FORM_24Q stays NOT_CONFIGURED (payroll-outputs/reports.ts: the return needs the TAN, deductee PANs, challan details
+// Link to Form 24Q: no return is produced (payroll-outputs/reports.ts: the return needs the TAN, deductee PANs, challan details
 // and the owner's template). The challans are reconciled, month by month, against the Form 24Q working data (tdsRegister: TDS deducted
 // from processed payroll and paid final settlements), read-only and without changing it: the reconciliation needs the payroll report
 // grant as well, and company scope, since it compares company totals.

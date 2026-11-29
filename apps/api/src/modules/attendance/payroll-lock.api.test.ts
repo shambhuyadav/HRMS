@@ -1,6 +1,7 @@
 // Attendance and the processed-payroll lock (FR-022 "payroll-lock dependencies"; BR-037 "locked historical results are
 // not silently rewritten"; BR-047; ZT36). Payroll is calculated, approved and processed through the API; every attempt to
-// change a day the frozen record used is then refused or skipped with a count, and the source punch still arrives.
+// change a day the frozen record used is then refused or skipped with a count, and the source punch still arrives. A punch stored
+// after the freeze is queued for HR to resolve in the open period (docs/03 I-96 item 2).
 // Synthetic employees, banks and amounts only. Fixed past dates (2026-03-02 is a Monday).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uniq } from '../../../../../db/tests/fixtures.js';
@@ -202,5 +203,124 @@ describe.runIf(isModuleActive('payroll'))('attendance a processed payroll used (
     const res = await amendment!;
     expect({ statusCode: res.statusCode, error: res.json().error }).toEqual(LOCK_ERROR);
     expect(await recordOn(open.employee_id, TUE)).toMatchObject({ status: 'PRESENT', amended: false });
+  });
+
+  // BR-037 "Late punches enter approved open-period amendment processing" (docs/03 I-96 item 2; 0341; late-punches.ts).
+  describe('late punches of a locked day go to HR, never into the day', () => {
+    interface QueueEntry {
+      id: string;
+      employeeId: string;
+      workDate: string;
+      occurredAt: string;
+      state: string;
+      resolutionReason: string | null;
+      version: number;
+    }
+    const REASON = 'Paid through the April run (synthetic)';
+    const queue = async (state = 'OPEN') => (await h.call(hr, 'GET', `/v1/attendance/late-punches?state=${state}`)).json() as { items: QueueEntry[]; total: number };
+    const queuedFor = async (employeeId: string, state = 'OPEN') => (await queue(state)).items.filter((i) => i.employeeId === employeeId);
+    const punchFor = async (code: string, day: string) => {
+      const res = await h.call(hr, 'POST', '/v1/attendance/punches', { punches: [{ employeeCode: code, occurredAt: `${day}T09:00:00+05:30`, direction: 'IN', externalEventKey: uniq('evt-') }] });
+      expect(res.json()).toMatchObject({ accepted: 1, rejected: [] });
+    };
+    /** A locked day with one punch stored after the payroll that used it froze, and that day processed again. */
+    const lateOn = async (day: string) => {
+      const dept = await department();
+      const e = await person(dept);
+      await attendance(h, A, e.id, day, 'PRESENT');
+      await processedRun('2026-03', dept);
+      await punchFor(e.code, day);
+      const result = await processDay(day);
+      return { dept, e, result };
+    };
+
+    it('BR-037: a punch stored after the payroll lock leaves the day unchanged, is counted SKIPPED_LOCKED and is queued for HR, once', async () => {
+      const dept = await department();
+      const e = await person(dept);
+      await attendance(h, A, e.id, MON, 'PRESENT');
+      await processedRun('2026-03', dept);
+      await punchFor(e.code, MON);
+      const before = await recordOn(e.id, MON);
+
+      const result = await processDay(MON);
+      expect(result.SKIPPED_LOCKED).toBeGreaterThanOrEqual(1);
+      expect(await recordOn(e.id, MON)).toEqual(before);
+      const listed = (await queue()).items.find((i) => i.employeeId === e.id);
+      expect(listed).toMatchObject({ workDate: MON, direction: 'IN', sourceKind: 'MANUAL_IMPORT', payrollPeriodCode: '2026-03', state: 'OPEN', version: 1 });
+      expect(new Date(listed!.occurredAt).toISOString()).toBe('2026-03-02T03:30:00.000Z');
+
+      // Processing the day again counts the same days, changes nothing and queues nothing more.
+      expect((await processDay(MON)).SKIPPED_LOCKED).toBe(result.SKIPPED_LOCKED);
+      expect(await queuedFor(e.id)).toHaveLength(1);
+      expect(await recordOn(e.id, MON)).toEqual(before);
+    });
+
+    it('BR-037: HR resolves a queued late punch in the open period with a reason; never on their own record; the locked day stays as it was', async () => {
+      const { e } = await lateOn(WED);
+      const [entry] = await queuedFor(e.id);
+      const resolve = (a: TestActor, body: Record<string, unknown> = {}) =>
+        h.call(a, 'POST', `/v1/attendance/late-punches/${entry!.id}/resolve`, { expectedVersion: entry!.version, reason: REASON, ...body });
+
+      const self = await h.actor(A, 'EMPLOYEE', { employeeId: e.id });
+      expect((await resolve(self)).statusCode).toBe(403); // no amendment duty
+      expect((await h.call(manager, 'GET', '/v1/attendance/late-punches')).statusCode).toBe(403);
+      // The same person, linked to the employee, acting in an HR role.
+      const ownHr = await h.actor(A, 'HR_ADMINISTRATOR', { user: self.user });
+      expect((await resolve(ownHr)).json().error).toBe('SELF_ACTION_NOT_ALLOWED');
+      expect((await resolve(hr, { expectedVersion: entry!.version + 1 })).json().error).toBe('STALE_VERSION');
+      expect((await resolve(hr, { reason: '   ' })).statusCode).toBe(400);
+
+      const before = await recordOn(e.id, WED);
+      expect((await resolve(hr)).json()).toEqual({ id: entry!.id, state: 'RESOLVED' });
+      expect((await resolve(hr, { expectedVersion: entry!.version + 1 })).json().error).toBe('INVALID_STATE');
+      expect(await queuedFor(e.id)).toEqual([]);
+      expect(await queuedFor(e.id, 'RESOLVED')).toMatchObject([{ state: 'RESOLVED', resolutionReason: REASON }]);
+      expect(await recordOn(e.id, WED)).toEqual(before);
+      const audit = await h.one<{ action: string; reason: string }>(`select action, reason from audit_event where company_id = $1 and resource_code = 'attendance_late_punch' and record_key = $2`, [A.id, entry!.id]);
+      expect(audit).toEqual({ action: 'RESOLVE', reason: REASON });
+    });
+
+    it('BR-037: a punch already stored when the payroll froze is not late, and a punch of an unlocked day is evaluated into its day as usual', async () => {
+      const dept = await department();
+      const e = await person(dept);
+      await attendance(h, A, e.id, TUE, 'PRESENT');
+      await punchFor(e.code, TUE); // stored before the freeze: the payroll used the day as it then stood
+      await processedRun('2026-03', dept);
+      expect((await processDay(TUE)).SKIPPED_LOCKED).toBeGreaterThanOrEqual(1);
+      expect(await queuedFor(e.id)).toEqual([]);
+
+      // April is not processed: the punch goes into its day.
+      const april = '2026-04-06';
+      await punchFor(e.code, april);
+      expect((await processDay(april)).SKIPPED_LOCKED).toBe(0);
+      expect(await recordOn(e.id, april)).toMatchObject({ calculationCount: 1 });
+      expect(await queuedFor(e.id)).toEqual([]);
+    });
+
+    it('BR-037: the database holds a late punch to its facts and to one resolution, and keeps every row (0341)', async () => {
+      const { dept, e } = await lateOn(MON);
+      const [entry] = await queuedFor(e.id);
+      const row = await h.one<{ payroll_record_id: string; bulk_job_id: string }>(`select payroll_record_id, bulk_job_id from attendance_late_punch where id = $1`, [entry!.id]);
+      const guard = { code: '23514', constraint: 'attendance_late_punch_guard' };
+      const insert = (punchId: string, state: string) =>
+        h.db.query(
+          `insert into attendance_late_punch (company_id, employee_id, punch_id, work_date, payroll_record_id, bulk_job_id, state, resolution_reason, resolved_by, resolved_at, created_by)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          [A.id, e.id, punchId, MON, row.payroll_record_id, row.bulk_job_id, state, state === 'RESOLVED' ? 'Synthetic' : null, state === 'RESOLVED' ? hr.user : null, state === 'RESOLVED' ? new Date() : null, hr.user],
+        );
+      // Another employee's punch is not this employee's late punch, and no row is written already resolved.
+      const other = await person(dept);
+      await punchFor(other.code, MON);
+      const otherPunch = await h.one<{ id: string }>(`select id from attendance_punch where employee_id = $1`, [other.id]);
+      await expect(insert(otherPunch.id, 'OPEN')).rejects.toMatchObject(guard);
+      await expect(insert(otherPunch.id, 'RESOLVED')).rejects.toMatchObject(guard);
+
+      // Its facts never change; it resolves once; nothing is deleted.
+      await expect(h.db.query(`update attendance_late_punch set work_date = $2 where id = $1`, [entry!.id, TUE])).rejects.toMatchObject(guard);
+      await expect(h.db.query(`delete from attendance_late_punch where id = $1`, [entry!.id])).rejects.toThrow(/cannot be deleted/);
+      expect((await h.call(hr, 'POST', `/v1/attendance/late-punches/${entry!.id}/resolve`, { expectedVersion: entry!.version, reason: 'No pay effect (synthetic)' })).statusCode).toBe(200);
+      await expect(h.db.query(`update attendance_late_punch set resolution_reason = 'Changed later' where id = $1`, [entry!.id])).rejects.toMatchObject(guard);
+      await expect(h.db.query(`update attendance_late_punch set state = 'OPEN', resolution_reason = null, resolved_by = null, resolved_at = null where id = $1`, [entry!.id])).rejects.toMatchObject(guard);
+    });
   });
 });

@@ -191,13 +191,21 @@ interface PartB {
     exemptAllowances: string;
     tdsDeducted: string;
     finalSettlement?: { taxableSalary: string; exemptAllowances: string; tdsDeducted: string } | null;
+    /** I-93: approved salary paid here before go-live and its TDS, included in the figures above (absent when none is approved). */
+    beforeGoLive?: { taxableSalary: string; tdsDeducted: string };
+    /** I-93: the year's approved perquisites, included in the gross salary (absent when none is approved). */
+    perquisites?: string;
   };
   standardDeduction?: string;
   hraExemption?: { exemption: string; hraReceived: string; salaryForHra: string; rentPaid: string; metro: boolean } | null;
-  previousEmployment?: { salary: string; tds: string } | null;
+  /** `source` is PAST_SALARY_UPLOAD when an approved upload replaced the Form 12B figures proved (I-93). */
+  previousEmployment?: { salary: string; tds: string; source?: string } | null;
   deductions?: { categoryCode: string; amount: string; limit: string | null; allowed: string }[];
   taxableIncome?: string;
   tax?: { slabTax: string; rebate: string; surcharge: string; cess: string; total: string };
+  /** I-93: the year's approved tax adjustments and the tax due with them (absent when none is approved). */
+  taxAdjustment?: string;
+  taxDue?: string;
   balance?: string;
   partA: { status: string; reason: string };
 }
@@ -210,8 +218,8 @@ function partBStatus(d: PartB): string {
 
 /**
  * FR-107 (I-90): Form 16 Part B working data of one employee and year, as the server computes it from processed payroll, the accepted
- * declaration and proofs, and the active INCOME_TAX pack. It is the reviewer's working data, never the certificate (Part A comes from
- * TRACES); figures are shown exactly as returned.
+ * declaration and proofs, the approved tax inputs and adjustments (I-93), and the active INCOME_TAX pack. It is the reviewer's working
+ * data, never the certificate (Part A comes from TRACES); figures are shown exactly as returned.
  */
 function Form16PartB({ declarations }: { declarations: (Declaration & { employeeId?: string })[] }) {
   const [employeeId, setEmployeeId] = useState('');
@@ -271,6 +279,18 @@ function Form16PartB({ declarations }: { declarations: (Declaration & { employee
               <dd>{`${amount(d.salary.finalSettlement.taxableSalary)} taxable, ${amount(d.salary.finalSettlement.tdsDeducted)} TDS`}</dd>
             </>
           )}
+          {d.salary.beforeGoLive && (
+            <>
+              <dt>Salary here before go-live (included)</dt>
+              <dd>{`${amount(d.salary.beforeGoLive.taxableSalary)} taxable, ${amount(d.salary.beforeGoLive.tdsDeducted)} TDS`}</dd>
+            </>
+          )}
+          {d.salary.perquisites && (
+            <>
+              <dt>Perquisites (included)</dt>
+              <dd>{amount(d.salary.perquisites)}</dd>
+            </>
+          )}
           <dt>Gross salary</dt>
           <dd>{amount(d.salary.grossSalary)}</dd>
           <dt>Exempt allowances</dt>
@@ -278,7 +298,7 @@ function Form16PartB({ declarations }: { declarations: (Declaration & { employee
           {d.previousEmployment && (
             <>
               <dt>Earlier employer this year (Form 12B)</dt>
-              <dd>{`${amount(d.previousEmployment.salary)} salary, ${amount(d.previousEmployment.tds)} tax deducted`}</dd>
+              <dd>{`${amount(d.previousEmployment.salary)} salary, ${amount(d.previousEmployment.tds)} tax deducted${d.previousEmployment.source === 'PAST_SALARY_UPLOAD' ? ', from the approved past salary upload' : ''}`}</dd>
             </>
           )}
           {d.hraExemption && (
@@ -295,6 +315,14 @@ function Form16PartB({ declarations }: { declarations: (Declaration & { employee
           <dd>{amount(d.taxableIncome)}</dd>
           <dt>Tax for the year</dt>
           <dd>{amount(d.tax?.total)}</dd>
+          {d.taxAdjustment && (
+            <>
+              <dt>Tax adjustments approved</dt>
+              <dd>{amount(d.taxAdjustment)}</dd>
+              <dt>Tax due</dt>
+              <dd>{amount(d.taxDue)}</dd>
+            </>
+          )}
           <dt>TDS deducted</dt>
           <dd>{amount(d.salary.tdsDeducted)}</dd>
           <dt>Balance</dt>

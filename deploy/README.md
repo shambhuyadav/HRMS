@@ -208,6 +208,20 @@ sudo rm /root/smtp-password.txt
 to open sending to everyone. Emails carry state only (never pay, amounts or reasons) and a link to the app; the delivery log shows
 each attempt. Later setup runs keep these settings unless new ones are given.
 
+**Password recovery (FR-001)** comes with email. While SMTP is configured, setup (`deploy/keycloak/configure-realm.sh`) offers
+"Forgot password?" on the sign-in page and gives Keycloak the same SMTP account to email the link. The journey asks for the
+authenticator code after the link is opened and before a new password can be set, and never removes the authenticator app, so a reset
+needs the mailbox and the app. The page answers the same whether or not an address has an account. Without SMTP no link is offered
+(a reset that cannot send would fail for real accounts only, which would reveal them). `EMAIL_TEST_RECIPIENTS` does not apply to these
+emails: they go only to the person who asked, at their own address. To apply it without a full setup run, and to check it end to end
+(about two minutes; a temporary synthetic user, and the realm's email goes to a catcher in the script meanwhile, then is put back):
+
+```bash
+sudo PUBLIC_ORIGIN=https://hrstop.duckdns.org bash /var/www/html/HRMS/deploy/keycloak/configure-realm.sh
+sudo NODE_EXTRA_CA_CERTS=/etc/hrms/tls/hrms.crt node /var/www/html/HRMS/deploy/scripts/verify-password-reset.mjs
+sudo NODE_EXTRA_CA_CERTS=/etc/hrms/tls/hrms.crt node /var/www/html/HRMS/deploy/scripts/verify-sign-in.mjs
+```
+
 ## Backups
 
 `hrms-backup.timer` writes nightly to `/var/backups/hrms` (14 days): both databases (`pg_dump -Fc`), the uploaded files and

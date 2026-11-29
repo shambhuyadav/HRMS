@@ -42,6 +42,17 @@ const fieldSchema = {
   },
 } as const;
 
+/**
+ * BR-035; DF09 "Profile activation requires a successful synthetic/safe preview"; DF13 "changing it requires preview and revision
+ * activation" (decided under owner delegation, 6 Nov 2026, docs/03 I-96 item 3; 0340). A revision takes effect only when the latest
+ * safe preview of that same revision passed: it mapped at least one sample and every sample it was given. A preview never carries
+ * over to another revision, and needs no time limit, since an approved revision never changes.
+ */
+const latestPreviewPassed = async (db: Queryable, companyId: string, revisionId: string): Promise<boolean> =>
+  (await db.query<{ passed: boolean }>(`select hrms_biometric_preview_passed($1, $2) as passed`, [companyId, revisionId])).rows[0]!.passed;
+
+const previewRequired = () => new HttpError(422, 'PREVIEW_REQUIRED', 'A mapping revision takes effect only after a passing safe preview of that revision');
+
 function requireCompanyScope(grant: AccessGrant) {
   const { departments, locations, employees } = grant.filters;
   if (grant.scopeKind !== 'COMPANY' || departments.length + locations.length + employees.length > 0) throw new HttpError(403, 'FORBIDDEN', 'Not permitted');
@@ -188,7 +199,8 @@ export async function biometricRoutes(app: FastifyInstance, opts: { db: Database
   );
 
   // The revisions of one profile, latest first, with their fields (FR-086 "versioned"). Whether the caller wrote each one
-  // decides whether a screen offers its approval; the approval route refuses it anyway.
+  // decides whether a screen offers its approval; the approval route refuses it anyway. Whether the latest safe preview of each
+  // passed tells the screen whether approval and activation can go ahead (I-96 item 3).
   app.get('/biometric/profiles/:id/mappings', { schema: { params: idParams } }, async (request) => {
     const { id } = request.params as { id: string };
     const grant = await requireAccess(db, request, 'biometric', 'mapping_manage', ['operational'], { recordKey: id });
@@ -198,7 +210,8 @@ export async function biometricRoutes(app: FastifyInstance, opts: { db: Database
     const revisions = (
       await db.query<{ id: string }>(
         `select id, revision, effective_from as "effectiveFrom", effective_to as "effectiveTo", dedupe_strategy as "dedupeStrategy", timestamp_rule as "timestampRule",
-                approved_by is not null as approved, approved_at as "approvedAt", created_by = $3 as "ownRevision", version
+                approved_by is not null as approved, approved_at as "approvedAt", created_by = $3 as "ownRevision", version,
+                hrms_biometric_preview_passed(company_id, id) as "previewPassed"
            from biometric_mapping_revision where company_id = $1 and profile_id = $2 order by revision desc`,
         [grant.companyId, id, grant.userId],
       )
@@ -221,6 +234,8 @@ export async function biometricRoutes(app: FastifyInstance, opts: { db: Database
       if (!m) throw notFound();
       if (m.approved_by) throw new HttpError(409, 'INVALID_STATE', 'Already approved');
       if (m.created_by === grant.userId) throw new HttpError(403, 'SELF_APPROVAL', 'A mapping cannot be approved by its author');
+      // DF13 "changing it requires preview and revision activation": approval is the revision's activation (I-96 item 3; 0340).
+      if (!(await latestPreviewPassed(tx, grant.companyId, id))) throw previewRequired();
       // BR-035, DF13 "changing it requires preview and revision activation": the revision in force ends where this one starts
       // (approved revisions never overlap, 0014). Runs stay pinned to the revision they used.
       const closed = await tx.query<{ revision: number }>(
@@ -242,17 +257,31 @@ export async function biometricRoutes(app: FastifyInstance, opts: { db: Database
     return { mappingRevisionId: id, approved: true };
   });
 
-  // Safe preview (DF13): maps sample records with a mapping revision and applies nothing.
+  // Safe preview (DF13): maps sample records with a mapping revision and applies no attendance event. Its outcome is kept (counts
+  // only, never the samples), because approval and activation need the latest preview of the revision to have passed (I-96 item 3).
   app.post(
     '/biometric/mappings/:id/preview',
     { schema: { params: idParams, body: { type: 'object', additionalProperties: false, required: ['records'], properties: { records: { type: 'array', maxItems: 50 } } } } },
     async (request) => {
       const { id } = request.params as { id: string };
       const grant = await requireAccess(db, request, 'biometric', 'mapping_manage', ['operational'], { recordKey: id });
-      const rev = (await db.query<{ timestamp_rule: 'ISO_WITH_OFFSET' | 'LOCAL_IN_PROVIDER_ZONE' }>(`select timestamp_rule from biometric_mapping_revision where company_id = $1 and id = $2`, [grant.companyId, id])).rows[0];
+      const rev = (
+        await db.query<{ profile_id: string; timestamp_rule: 'ISO_WITH_OFFSET' | 'LOCAL_IN_PROVIDER_ZONE' }>(`select profile_id, timestamp_rule from biometric_mapping_revision where company_id = $1 and id = $2`, [
+          grant.companyId,
+          id,
+        ])
+      ).rows[0];
       if (!rev) throw notFound();
       const fields = await loadFields(db, grant.companyId, id);
-      return { results: (request.body as { records: unknown[] }).records.map((r) => mapRecord(r, fields, rev.timestamp_rule)) };
+      const results = (request.body as { records: unknown[] }).records.map((r) => mapRecord(r, fields, rev.timestamp_rule));
+      const mapped = results.filter((r) => r.ok).length;
+      // Passing needs at least one sample, and every sample mapped (0340 biometric_mapping_preview_passed_rule).
+      const passed = results.length > 0 && mapped === results.length;
+      await db.query(
+        `insert into biometric_mapping_preview (company_id, profile_id, mapping_revision_id, record_count, mapped_count, passed, created_by) values ($1, $2, $3, $4, $5, $6, $7)`,
+        [grant.companyId, rev.profile_id, id, results.length, mapped, passed, grant.userId],
+      );
+      return { results, passed };
     },
   );
 
@@ -262,12 +291,16 @@ export async function biometricRoutes(app: FastifyInstance, opts: { db: Database
     requireCompanyScope(grant);
     await withTransaction(db, async (tx) => {
       await reassertAccess(tx, grant, 'biometric', 'profile_manage', ['operational']);
-      const ok = await tx.query(
-        `select 1 from biometric_mapping_revision where company_id = $1 and profile_id = $2 and approved_by is not null
-            and effective_from <= now() and (effective_to is null or effective_to > now())`,
-        [grant.companyId, id],
-      );
-      if (!ok.rowCount) throw new HttpError(422, 'MAPPING_NOT_APPROVED', 'Activation needs an approved, effective mapping revision');
+      const inForce = (
+        await tx.query<{ id: string }>(
+          `select id from biometric_mapping_revision where company_id = $1 and profile_id = $2 and approved_by is not null
+              and effective_from <= now() and (effective_to is null or effective_to > now())`,
+          [grant.companyId, id],
+        )
+      ).rows[0];
+      if (!inForce) throw new HttpError(422, 'MAPPING_NOT_APPROVED', 'Activation needs an approved, effective mapping revision');
+      // DF09 "Profile activation requires a successful synthetic/safe preview": of the revision in force (I-96 item 3; 0340).
+      if (!(await latestPreviewPassed(tx, grant.companyId, inForce.id))) throw previewRequired();
       const res = await tx.query(`update biometric_profile set active = true, updated_by = $3 where company_id = $1 and id = $2 and not active`, [grant.companyId, id, grant.userId]);
       if (res.rowCount) await profileAudit(tx, grant, id, 'ACTIVATE', true);
       else if (!(await tx.query(`select 1 from biometric_profile where company_id = $1 and id = $2`, [grant.companyId, id])).rowCount) throw notFound();

@@ -1,6 +1,6 @@
 // Perquisites and past salary uploads over HTTP (BRD coverage CL-085 upload perquisites, CL-084 / CL-119 upload past salary; FR-039;
 // I-90; DF09 imports; BR-026 row scope; C4 never one's own record): preview, commit, superseding revisions that never overwrite, the
-// row rules, the year view, and the plain statement that the TDS projection does not read them yet. Synthetic data only.
+// row rules, the year view, and the plain statement that only approved values feed the TDS projection (I-93). Synthetic data only.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uniq } from '../../../../../db/tests/fixtures.js';
 import { type Company, type Harness, startHarness, type TestActor } from '../../test/harness.js';
@@ -75,8 +75,8 @@ describe.runIf(isModuleActive('payroll-extras'))('perquisites and past salary (C
     await expect(h.db.query(`update payroll_perquisite set value = 1 where company_id = $1`, [A.id])).rejects.toThrow();
 
     const view = (await h.call(admin, 'GET', '/v1/payroll-extras/tax-inputs?fiscalYear=2026-27')).json();
-    // I-90: the projection does not read them, and says so.
-    expect(view.tdsProjection.status).toBe('NOT_FED');
+    // I-93: only approved values feed the projection, and the view says so (tax-input-approval.api.test.ts decides batches).
+    expect(view.tdsProjection.status).toBe('FED_WHEN_APPROVED');
     const mine = view.items.find((i: { employeeId: string }) => i.employeeId === early.id);
     expect(mine.perquisites).toEqual([expect.objectContaining({ month: '2026-05', perquisiteType: 'RENT_FREE_ACCOMMODATION', value: '1200.00', revision: 2 })]);
     // The import framework's audit: each commit is recorded on the batch.

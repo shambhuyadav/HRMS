@@ -69,7 +69,8 @@ export function SalaryPanel({ employee, onEmployee, focusRequest }: { employee: 
 
 /** Refusals of a correction in plain words; any other is shown as the server sent it. */
 const CORRECTION_REFUSALS: Readonly<Record<string, string>> = {
-  PAYROLL_PROCESSED: 'Payroll has been processed for this period, and processed payroll never changes. Correcting it needs an arrears case, which is not available yet. A change from a later date is an off-cycle case.',
+  PAYROLL_PROCESSED:
+    'Payroll has been processed from the date of this change, and processed payroll never changes. Correct it from that date or an earlier one: the difference then becomes an arrears case. To move the change to a later date, first correct it back to the earlier amount from its own date, then propose an off-cycle change from the later date.',
   PAYROLL_IN_PROGRESS: 'A payroll run has already calculated this period. Revise or cancel that run first.',
   NOT_LATEST_CHANGE: 'Only the latest salary change can be corrected, and a later one exists.',
   ALREADY_CORRECTED: 'This change has already been corrected. Correct the correction instead.',

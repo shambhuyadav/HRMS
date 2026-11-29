@@ -15,15 +15,91 @@ import { Badge, Empty, ErrorNote, Notice, Section } from '../../ui';
 // ---------------------------------------------------------------------------------------------------------
 // Notification rules (FR-085, FR-061; DF12; decision I-35): every revision of every rule with its wording. A change is
 // a new revision effective from a future instant later than the latest one, audited with its reason; the revision it
-// supersedes ends exactly then, so one revision is ever in force. Only the wording (approved placeholders only) and,
-// for an optional rule, whether it sends can change: event, channel, recipients, timing and retry ceiling carry over,
-// and a mandatory rule cannot be switched off. The server decides every rule; this screen only shows what it returned.
+// supersedes ends exactly then, so one revision is ever in force. Only the wording (approved placeholders only), the
+// reminder timing of the rule that carries it (FR-085, FR-082, BR-031; decision I-98) and, for an optional rule, whether
+// it sends can change: event, channel, recipients and retry ceiling carry over, and a mandatory rule cannot be switched
+// off. The server decides every rule; this screen only shows what it returned.
 // ---------------------------------------------------------------------------------------------------------
 
 /** GET /v1/notifications/rules and POST /v1/notifications/rules/:code/revisions (ceiling only, never a default duty). */
 export const MANAGE_RULES = 'notification.manage_rules.operational';
 
-interface RuleRevision {
+/**
+ * I-98: when a reminder occurs. Only the rule named after a reminder event carries one of these, and the server says which; the
+ * other rules of that event follow it. Absent from a server that predates them.
+ */
+export interface RuleTiming {
+  /** APPROVAL_REMINDER, APPROVAL_ESCALATION: business days a pending decision waits before the notice. */
+  waitBusinessDays?: number | null;
+  /** CONFIRMATION_DUE: days before the due date, largest first; 0 is the due date. */
+  leadDays?: number[] | null;
+  /** CONFIRMATION_OVERDUE: days between reminders while overdue. */
+  overdueEveryDays?: number | null;
+}
+
+type TimingField = keyof RuleTiming;
+
+/** The timing a revision carries, if any. */
+function carriedTiming(r: RuleTiming): TimingField | null {
+  if (r.waitBusinessDays != null) return 'waitBusinessDays';
+  if (r.leadDays != null) return 'leadDays';
+  if (r.overdueEveryDays != null) return 'overdueEveryDays';
+  return null;
+}
+
+/** A revision's reminder timing in words, or null when it carries none. */
+export function timingWords(r: RuleTiming): string | null {
+  if (r.waitBusinessDays != null) return `after ${r.waitBusinessDays} business days waiting`;
+  if (r.leadDays != null) return `${r.leadDays.join(', ')} days before the due date (0 is the due date)`;
+  if (r.overdueEveryDays != null) return `every ${r.overdueEveryDays} days while overdue`;
+  return null;
+}
+
+/** Days typed as "30, 7, 1, 0": each different day once, largest first, as the server keeps them; null when a part is not a whole number. */
+function daysFrom(text: string): number[] | null {
+  const parts = text.split(',').map((p) => p.trim()).filter((p) => p !== '');
+  if (parts.length === 0 || parts.some((p) => !/^\d+$/.test(p))) return null;
+  return [...new Set(parts.map(Number))].sort((a, b) => b - a);
+}
+
+/** Two lists of days, each largest first, name the same days. */
+const sameDays = (a: number[] | null | undefined, b: number[] | null | undefined) => (a ?? []).join(',') === (b ?? []).join(',');
+
+/** The timing a revision carries as the form edits it: days as "30, 7, 1, 0", or one number of days. */
+function timingTextOf(r: RuleTiming): string {
+  if (r.leadDays != null) return r.leadDays.join(', ');
+  if (r.waitBusinessDays != null) return String(r.waitBusinessDays);
+  if (r.overdueEveryDays != null) return String(r.overdueEveryDays);
+  return '';
+}
+
+/** What the typed timing would send for the rule's own timing, or null while it is not whole numbers of days. */
+function typedTiming(field: TimingField, text: string): RuleTiming | null {
+  if (field === 'leadDays') {
+    const days = daysFrom(text);
+    return days ? { leadDays: days } : null;
+  }
+  const value = text.trim();
+  if (!/^\d+$/.test(value)) return null;
+  if (field === 'waitBusinessDays') return { waitBusinessDays: Number(value) };
+  return { overdueEveryDays: Number(value) };
+}
+
+/** Whether the typed timing differs from what the revision carries. */
+function timingDiffers(typed: RuleTiming, latest: RuleTiming): boolean {
+  if (typed.leadDays !== undefined) return !sameDays(typed.leadDays, latest.leadDays);
+  if (typed.waitBusinessDays !== undefined) return typed.waitBusinessDays !== latest.waitBusinessDays;
+  return typed.overdueEveryDays !== latest.overdueEveryDays;
+}
+
+/** The label of the timing field, by the timing the rule carries. */
+const TIMING_LABEL: Readonly<Record<TimingField, string>> = {
+  waitBusinessDays: 'Business days a decision waits before this notice',
+  leadDays: 'Days before the due date (comma-separated; 0 is the due date)',
+  overdueEveryDays: 'Days between reminders while overdue',
+};
+
+interface RuleRevision extends RuleTiming {
   id: string;
   code: string;
   revision: number;
@@ -77,7 +153,17 @@ function revisionRefusal(error: unknown): string | null {
     case 'MANDATORY_RULE':
       return 'This notification is mandatory and cannot be switched off.';
     case 'NO_CHANGE':
-      return 'This revision changes nothing: the wording and whether the notification is sent are as they are now.';
+      return 'This revision changes nothing: the wording, the reminder timing and whether the notification is sent are as they are now.';
+    case 'TIMING_OUT_OF_RANGE': {
+      // The server names the bound it applied (rules.ts TIMING_LIMITS); this screen holds none of its own.
+      const limit = (error.details ?? {}) as { field?: string; min?: number; max?: number };
+      const range = `from ${limit.min ?? '—'} to ${limit.max ?? '—'}`;
+      if (limit.field === 'leadDayCount') return `Name ${range} different days before the due date.`;
+      if (limit.field === 'leadDays') return `Each day before the due date must be a whole number ${range}.`;
+      return `The reminder timing must be a whole number of days ${range}.`;
+    }
+    case 'TIMING_NOT_APPLICABLE':
+      return 'This notification has no reminder timing of its own; it follows the rule named after its event.';
     case 'REVISION_PENDING':
       return 'A change to this rule is already waiting for approval. It has to be decided before another can be proposed.';
     case 'PLACEHOLDER_NOT_APPROVED': {
@@ -125,8 +211,8 @@ export function NotificationRulesPage() {
     <Section title="Notification rules">
       <Hint>
         A change is a new revision that takes effect from a future date and time once someone other than its author approves it; the revision before it then ends at that moment, so
-        one revision is in force at a time. Only the wording and, for an optional notification, whether it is sent can change. The event, channel, recipients, timing and retry
-        ceiling carry over unchanged.
+        one revision is in force at a time. Only the wording, the timing of a reminder and, for an optional notification, whether it is sent can change. The event, channel,
+        recipients and retry ceiling carry over unchanged. A timing change moves only the reminders still to come; one already sent is never sent again.
       </Hint>
       <Notice notice={scheduled ? { text: scheduled, ok: true } : null} />
       {rules.isPending && <LoadingLine>Loading rules…</LoadingLine>}
@@ -141,6 +227,10 @@ export function NotificationRulesPage() {
           const inForce = revisions.find((r) => r.status === 'IN_FORCE');
           const changing = editing === code;
           const proposingEmail = editing === `${code}:email`;
+          // I-98: the rule's own reminder timing, or the rule named after its event whose timing it follows.
+          const ownTiming = timingWords(latest);
+          const timedBy = ownTiming ? undefined : groups.find((g) => g.code === latest.eventType && g.code !== code && g.revisions.some((r) => carriedTiming(r) !== null));
+          const showsTiming = revisions.some((r) => carriedTiming(r) !== null);
           return (
             <li key={code} aria-label={`Rule ${code}`}>
               <div>
@@ -164,6 +254,18 @@ export function NotificationRulesPage() {
                   <dt>Retry ceiling</dt>
                   <dd>{latest.retryCeiling}</dd>
                 </div>
+                {ownTiming && (
+                  <div>
+                    <dt>Timing</dt>
+                    <dd>{ownTiming}</dd>
+                  </div>
+                )}
+                {timedBy && (
+                  <div>
+                    <dt>Timing</dt>
+                    <dd>as set on {timedBy.code}</dd>
+                  </div>
+                )}
               </dl>
               <Table aria-label={`Revisions of ${code}`}>
                 <TableHeader>
@@ -173,6 +275,7 @@ export function NotificationRulesPage() {
                     <TableHead scope="col">From</TableHead>
                     <TableHead scope="col">Until</TableHead>
                     <TableHead scope="col">Sent</TableHead>
+                    {showsTiming && <TableHead scope="col">Timing</TableHead>}
                     <TableHead scope="col">Subject</TableHead>
                     <TableHead scope="col">Message</TableHead>
                   </TableRow>
@@ -192,6 +295,7 @@ export function NotificationRulesPage() {
                         <TableCell>{localDateTime(r.effectiveFrom)}</TableCell>
                         <TableCell>{localDateTime(r.effectiveTo)}</TableCell>
                         <TableCell>{r.active ? 'yes' : 'no (switched off)'}</TableCell>
+                        {showsTiming && <TableCell>{timingWords(r) ?? '—'}</TableCell>}
                         <TableCell>{r.subjectTemplate ?? '—'}</TableCell>
                         <TableCell>{r.bodyTemplate}</TableCell>
                       </TableRow>
@@ -272,6 +376,9 @@ function RuleRevisionForm({ latest, onScheduled, onStale, onCancel }: { latest: 
   const [subject, setSubject] = useState(latest.subjectTemplate ?? '');
   const [body, setBody] = useState(latest.bodyTemplate);
   const [reason, setReason] = useState('');
+  // I-98: the one reminder timing this rule carries, edited as text; the server checks its bounds.
+  const timingField = carriedTiming(latest);
+  const [timingText, setTimingText] = useState(timingTextOf(latest));
   // The datetime-local value is the viewer's local time; the API takes the instant.
   const instant = effectiveFrom ? new Date(effectiveFrom) : null;
   const validInstant = instant !== null && !Number.isNaN(instant.getTime());
@@ -279,6 +386,9 @@ function RuleRevisionForm({ latest, onScheduled, onStale, onCancel }: { latest: 
   const subjectChanged = subjectValue !== latest.subjectTemplate;
   const bodyChanged = body !== latest.bodyTemplate;
   const activeChanged = active !== latest.active;
+  const typed = timingField ? typedTiming(timingField, timingText) : null;
+  const timingValid = timingField === null || typed !== null;
+  const timingChanged = typed !== null && timingDiffers(typed, latest);
   const save = useMutation({
     mutationFn: () =>
       api<{ revision: number; effectiveFrom: string }>(`/v1/notifications/rules/${encodeURIComponent(latest.code)}/revisions`, {
@@ -289,6 +399,7 @@ function RuleRevisionForm({ latest, onScheduled, onStale, onCancel }: { latest: 
           ...(activeChanged ? { active } : {}),
           ...(subjectChanged ? { subjectTemplate: subjectValue } : {}),
           ...(bodyChanged ? { bodyTemplate: body } : {}),
+          ...(timingChanged ? typed : {}),
         },
       }),
     onSuccess: (r) => onScheduled(`Revision ${r.revision} of ${latest.code} is waiting for approval. Once approved it takes effect from ${localDateTime(r.effectiveFrom)}.`),
@@ -296,7 +407,7 @@ function RuleRevisionForm({ latest, onScheduled, onStale, onCancel }: { latest: 
       if (error instanceof ApiError && error.code === 'STALE_VERSION') onStale();
     },
   });
-  const ready = validInstant && (subjectChanged || bodyChanged || activeChanged) && body.trim() !== '' && reason.trim() !== '' && !save.isPending;
+  const ready = validInstant && (subjectChanged || bodyChanged || activeChanged || timingChanged) && timingValid && body.trim() !== '' && reason.trim() !== '' && !save.isPending;
   const refusal = revisionRefusal(save.error);
   return (
     <FormGrid
@@ -330,6 +441,13 @@ function RuleRevisionForm({ latest, onScheduled, onStale, onCancel }: { latest: 
           ? 'This message has no approved placeholders.'
           : `Approved placeholders: ${latest.approvedPlaceholders.map((p) => `{{${p}}}`).join(', ')}.`}
       </Hint>
+      {timingField && (
+        <FormField className="col-span-full">
+          {TIMING_LABEL[timingField]}
+          <Input inputMode="numeric" value={timingText} onChange={(e) => setTimingText(e.target.value)} />
+        </FormField>
+      )}
+      {timingField && !timingValid && <Hint>Enter whole numbers of days.</Hint>}
       <FormField className="col-span-full">
         Reason for the change
         <Input required maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} />

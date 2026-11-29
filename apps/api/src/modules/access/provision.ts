@@ -12,7 +12,7 @@
 import type { Queryable } from '../../db/queryable.js';
 import { dashboardFor, widgetPermission } from '../dashboard/service.js';
 import { INCREMENT_REVIEW_NOTIFICATIONS } from '../increment/notifications.js';
-import { EVENT_NOTICE_CATALOGUE } from '../notification/catalogue.js';
+import { EVENT_NOTICE_CATALOGUE, REMINDER_TIMING_START } from '../notification/catalogue.js';
 import { isModuleActive, MODULE_REGISTRATIONS } from '../registry.js';
 import { ensureDefaultScoringSetting } from '../appraisal/scoring-default.js';
 import { ensureDefaultSetting } from '../reporting/settings.js';
@@ -280,14 +280,27 @@ export async function provisionCompany(db: Queryable, opts: ProvisionOptions): P
        values ($1, $2, 1, 'en', 'IN_APP', $3, $4, $5, true, $6, $6) on conflict (company_id, code, revision, language, channel) do nothing`,
       [opts.companyId, n.code, n.subject, n.body, n.placeholders, opts.approvedBy],
     );
+    // I-98: a rule that times a reminder starts with the DF03/DF11 timing (0320 gave existing companies the same); other rules carry none.
+    const timing = REMINDER_TIMING_START[n.code];
     await db.query(
       `insert into notification_rule (company_id, code, revision, event_type, channel, recipient_selector, template_code, template_revision, template_id,
-                                      optional_event, effective_from, active, created_by, updated_by)
-       select t.company_id, t.code, 1, $3, 'IN_APP', $4, t.code, 1, t.id, $5, $6::date, true, $7, $7
+                                      optional_event, effective_from, active, wait_business_days, lead_days, overdue_every_days, created_by, updated_by)
+       select t.company_id, t.code, 1, $3, 'IN_APP', $4, t.code, 1, t.id, $5, $6::date, true, $8, $9::smallint[], $10, $7, $7
          from notification_template t
         where t.company_id = $1 and t.code = $2 and t.revision = 1 and t.language = 'en' and t.channel = 'IN_APP'
        on conflict (company_id, code, revision) do nothing`,
-      [opts.companyId, n.code, n.eventType, n.selector, n.optional, opts.effectiveFrom, opts.approvedBy],
+      [
+        opts.companyId,
+        n.code,
+        n.eventType,
+        n.selector,
+        n.optional,
+        opts.effectiveFrom,
+        opts.approvedBy,
+        timing?.waitBusinessDays ?? null,
+        timing?.leadDays ? [...timing.leadDays] : null,
+        timing?.overdueEveryDays ?? null,
+      ],
     );
   }
 

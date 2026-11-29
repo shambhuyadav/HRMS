@@ -4,7 +4,9 @@
 // independent person decides the case under an active valuation policy, and the first later payroll of the employee pays it once, on
 // the policy's arrears component (or recovers a negative total on its deduction). Closed periods are never reopened; an arrear is paid
 // and taxed in the month it is paid (any relief is the employee's claim under the tax rules in force). The employee/revision/period key
-// is unique while a case is live or paid, so the same revision cannot be paid twice (FR-035).
+// is unique while a case is live or paid, so the same revision cannot be paid twice (FR-035). I-95 (0336): each day is valued against
+// what the employee was already given for it, so several revisions in one processed month are never paid twice; a revision without
+// monthly salary components is never valued as zero pay; and approval values the case again.
 import { type Paging, pageOf } from '../../db/paging.js';
 import type { Queryable } from '../../db/queryable.js';
 import { HttpError, notFound } from '../../http/errors.js';
@@ -23,7 +25,7 @@ export const ARREARS_CALCULATION = {
   status: 'CALCULATED',
   code: 'ARREARS_CALCULATED',
   message:
-    'Amounts are calculated from the processed record and the salary revision, as a month is paid (paid days over the days of the month). An independently approved case is paid once by the first later payroll, under the active valuation policy; closed months are never reopened.',
+    'Amounts are calculated from the processed record and the salary revision, as a month is paid (paid days over the days of the month), each day against what was already given for it. An independently approved case is paid once by the first later payroll, under the active valuation policy; closed months are never reopened.',
 } as const;
 
 const VIEW = `select c.id, c.employee_id as "employeeId", e.employee_code as "employeeCode", e.display_name as "employeeName",
@@ -31,6 +33,8 @@ const VIEW = `select c.id, c.employee_id as "employeeId", e.employee_code as "em
     c.origin_payroll_record_id as "originRecordId", c.origin_run_id as "originRunId", ru.revision as "originRunRevision",
     p.period_code as "periodCode", p.financial_year as "financialYear", to_char(p.service_start, 'YYYY-MM-DD') as "serviceStart", to_char(p.service_end, 'YYYY-MM-DD') as "serviceEnd",
     c.currency_code as "currencyCode", c.reason, c.state, c.follows_case_id as "followsCaseId",
+    -- I-95 (0336): the days of the record the case valued.
+    to_char(c.covered_from, 'YYYY-MM-DD') as "coveredFrom", to_char(c.covered_to, 'YYYY-MM-DD') as "coveredTo",
     coalesce((select json_agg(json_build_object('componentCode', pc.code, 'amount', l.amount::text) order by pc.code)
                 from payroll_arrears_line l join pay_component pc on pc.company_id = l.company_id and pc.id = l.component_id
                where l.company_id = c.company_id and l.case_id = c.id), '[]'::json) as lines,
@@ -112,12 +116,39 @@ export interface ArrearsInput {
 }
 
 /**
- * FR-035 formula (I-79, decided under owner delegation, 6 Nov 2026; DF05 as the calculation pays a month). For each part of the origin
- * record's segments that the source revision covers and that was valued on another arrangement: the paid days of that part (its
- * calendar days less the loss-of-pay units on them) times the monthly difference of each FIXED head's component (source revision less
- * the segment's arrangement), over the record's days in month, summed per component and rounded half-up to the currency minor unit.
- * Earnings count up and employee deductions down; employer contributions are a cost, not pay, and are left out. The heads are the
- * origin run's. Components with no difference are left out.
+ * The days of origin record $2 that source revision $3 covers, each with the arrangement the employee was already given that day at
+ * (I-95): the source of the latest approved or paid arrears case on the record whose covered days include it (that case paid the
+ * difference up to its source), else the arrangement the record was calculated from. A CTE list after `with`; company $1.
+ */
+const DAYS_GIVEN = `
+       src as (select id, effective_from, effective_to from salary_arrangement where company_id = $1 and id = $3),
+       covered as (
+         select d::date as day, s.salary_arrangement_id as segment_arrangement_id
+           from payroll_record_segment s
+          cross join src
+          cross join lateral generate_series(greatest(s.segment_start, src.effective_from)::timestamp,
+                                             least(s.segment_end, coalesce(src.effective_to - 1, s.segment_end))::timestamp, interval '1 day') d
+          where s.company_id = $1 and s.record_id = $2),
+       given as (
+         select v.day,
+                coalesce((select a.source_arrangement_id from payroll_arrears_case a
+                           where a.company_id = $1 and a.origin_payroll_record_id = $2 and a.state in ('APPROVED', 'APPLIED')
+                             and v.day between a.covered_from and a.covered_to
+                           order by a.decided_at desc, a.id limit 1),
+                         v.segment_arrangement_id) as given_arrangement_id
+           from covered v)`;
+
+/**
+ * FR-035 formula (I-79, decided under owner delegation, 6 Nov 2026; DF05 as the calculation pays a month; I-95). Day by day over the
+ * origin record's segments that the source revision covers: the paid share of the day (1 less its loss-of-pay units) times the
+ * monthly difference of each FIXED head's component between the source revision and what the employee was already given for that day
+ * (DAYS_GIVEN), over the record's days in month, summed per component and rounded half-up once to the currency minor unit. Days
+ * already given at the source revision itself leave no difference. Earnings count up and employee deductions down; employer
+ * contributions are a cost, not pay, and are left out. The heads are the origin run's. Components with no difference are left out.
+ *
+ * Valuing each day against what was given (I-95) keeps several revisions of one processed month from being paid twice: an increment
+ * from the 16th whose case was approved, then a further one from the 25th, gives the second case only its own step up from the 25th.
+ * A correction's revision is valued the same way against the corrected revision's approved case, so a lower correction is recovered.
  */
 export async function computeArrears(db: Queryable, companyId: string, originRecordId: string, sourceArrangementId: string) {
   const rows = (
@@ -126,23 +157,19 @@ export async function computeArrears(db: Queryable, companyId: string, originRec
          select r.id, r.run_id, r.days_in_month::numeric as dim, ru.currency_minor_unit::smallint as mu
            from payroll_record r join payroll_run ru on ru.company_id = r.company_id and ru.id = r.run_id
           where r.company_id = $1 and r.id = $2),
-       src as (select id, effective_from, effective_to from salary_arrangement where company_id = $1 and id = $3),
-       part as (
-         select s.salary_arrangement_id as old_id, greatest(s.segment_start, src.effective_from) as f,
-                least(s.segment_end, coalesce(src.effective_to - 1, s.segment_end)) as t
-           from payroll_record_segment s cross join src
-          where s.company_id = $1 and s.record_id = $2 and s.salary_arrangement_id <> src.id),
+       ${DAYS_GIVEN},
        paid as (
-         select p.old_id, (p.t - p.f + 1) - coalesce((select sum(lp.units) from payroll_record_lop lp
-                                                     where lp.company_id = $1 and lp.record_id = $2 and lp.day between p.f and p.t), 0) as days
-           from part p where p.t >= p.f),
+         select g.given_arrangement_id,
+                1 - coalesce((select sum(lp.units) from payroll_record_lop lp where lp.company_id = $1 and lp.record_id = $2 and lp.day = g.day), 0) as units
+           from given g
+          where g.given_arrangement_id <> (select id from src)),
        diff as (
-         select sc.component_id, paid.days * sc.amount as signed
+         select sc.component_id, paid.units * sc.amount as signed
            from paid cross join src
            join salary_component sc on sc.company_id = $1 and sc.salary_arrangement_id = src.id and sc.basis = 'MONTHLY'
          union all
-         select sc.component_id, -(paid.days * sc.amount)
-           from paid join salary_component sc on sc.company_id = $1 and sc.salary_arrangement_id = paid.old_id and sc.basis = 'MONTHLY')
+         select sc.component_id, -(paid.units * sc.amount)
+           from paid join salary_component sc on sc.company_id = $1 and sc.salary_arrangement_id = paid.given_arrangement_id and sc.basis = 'MONTHLY')
        select d.component_id, pc.code,
               ((case when h.head_type = 'DEDUCTION' then -1 else 1 end) * sign(sum(d.signed))
                  * hrms_payroll_round_half_up(abs(sum(d.signed)), (select dim from rec), (select mu from rec)))::numeric(19, 4)::text as amount
@@ -160,6 +187,69 @@ export async function computeArrears(db: Queryable, companyId: string, originRec
   return rows.filter((r) => Number(r.amount) !== 0);
 }
 
+/** The first and last day of the origin record that the source revision covers: the days a case of it values (I-95, 0336). */
+async function coveredDays(db: Queryable, companyId: string, originRecordId: string, sourceArrangementId: string) {
+  return (
+    await db.query<{ covered_from: string | null; covered_to: string | null }>(
+      `with ${DAYS_GIVEN}
+       select to_char(min(day), 'YYYY-MM-DD') as covered_from, to_char(max(day), 'YYYY-MM-DD') as covered_to from covered`,
+      [companyId, originRecordId, sourceArrangementId],
+    )
+  ).rows[0]!;
+}
+
+/**
+ * I-95: a case is never valued against an arrangement without monthly salary components, which the formula would read as zero pay. The
+ * source revision and every arrangement the covered days were given at must carry them; set them through payroll first.
+ */
+async function assertComponentsPresent(db: Queryable, companyId: string, originRecordId: string, sourceArrangementId: string): Promise<void> {
+  const missing = (
+    await db.query<{ id: string }>(
+      `with ${DAYS_GIVEN}
+       select distinct a.id
+         from (select id from src union select given_arrangement_id from given) a (id)
+        where not exists (select 1 from salary_component sc where sc.company_id = $1 and sc.salary_arrangement_id = a.id and sc.basis = 'MONTHLY')
+        order by a.id`,
+      [companyId, originRecordId, sourceArrangementId],
+    )
+  ).rows.map((r) => r.id);
+  if (missing.length > 0) {
+    throw new HttpError(409, 'SALARY_COMPONENTS_MISSING', 'A salary arrangement this case compares has no monthly salary components, so its pay cannot be valued; set its components through payroll first', {
+      arrangementIds: missing,
+    });
+  }
+}
+
+/** Serialises the cases of one processed record, so each is raised and approved against the others' approved state (I-95). */
+async function lockOriginRecord(tx: Queryable, companyId: string, originRecordId: string): Promise<void> {
+  await advisoryLock(tx, `payroll_arrears_record:${companyId}:${originRecordId}`);
+}
+
+/**
+ * I-95: approval values the case again. Another case of the record approved meanwhile, or a later revision that shortened the source
+ * revision's days, changes what the case is worth: it is then returned and raised again (REVALUATION_REQUIRED, as a timesheet
+ * adjustment is when its valuation policy changed). Amounts compare as the exact decimal text both sides are written in.
+ */
+async function assertStillValued(
+  tx: Queryable,
+  companyId: string,
+  c: { id: string; origin_payroll_record_id: string; source_arrangement_id: string; covered_from: string | null; covered_to: string | null },
+): Promise<void> {
+  const calculated = await computeArrears(tx, companyId, c.origin_payroll_record_id, c.source_arrangement_id);
+  const covered = await coveredDays(tx, companyId, c.origin_payroll_record_id, c.source_arrangement_id);
+  const recorded = (await tx.query<{ component_id: string; amount: string }>(`select component_id, amount::text as amount from payroll_arrears_line where company_id = $1 and case_id = $2`, [companyId, c.id])).rows;
+  const sameLines = recorded.length === calculated.length && recorded.every((r) => calculated.some((now) => now.component_id === r.component_id && now.amount === r.amount));
+  const sameDays = covered.covered_from === c.covered_from && covered.covered_to === c.covered_to;
+  if (!sameLines || !sameDays) {
+    throw new HttpError(
+      409,
+      'REVALUATION_REQUIRED',
+      'What the employee was already given for these days, or the days the salary revision covers, changed after this case was raised; return it and raise it again so it is valued now',
+      { calculated: calculated.map((now) => ({ componentCode: now.code, amount: now.amount })), coveredFrom: covered.covered_from, coveredTo: covered.covered_to },
+    );
+  }
+}
+
 export async function proposeArrears(tx: Queryable, grant: AccessGrant, input: ArrearsInput) {
   const key = optionalKey(input.idempotencyKey);
   const origin = (
@@ -175,6 +265,7 @@ export async function proposeArrears(tx: Queryable, grant: AccessGrant, input: A
   await assertInScope(tx, grant, origin.employee_id);
   await assertNotOwn(tx, grant, origin.employee_id);
   await advisoryLock(tx, `payroll_arrears:${grant.companyId}:${origin.employee_id}:${input.sourceRevisionId}`);
+  await lockOriginRecord(tx, grant.companyId, input.originRecordId);
   await reassertAccess(tx, grant, 'payroll_arrears', 'propose', ['amount']);
   const replay = (await tx.query<{ id: string; employee_id: string; created_by: string }>(`select id, employee_id, created_by from payroll_arrears_case where company_id = $1 and submit_key = $2`, [grant.companyId, key])).rows[0];
   if (replay) {
@@ -207,8 +298,10 @@ export async function proposeArrears(tx: Queryable, grant: AccessGrant, input: A
   // FR-035 "rerunning the same revision does not pay the same arrears twice".
   if (live) throw new HttpError(409, 'ARREARS_CASE_EXISTS', 'This salary revision already has a case for that period', { caseId: live.id });
   const reason = requireText(input.reason, 'reason', 2000);
+  await assertComponentsPresent(tx, grant.companyId, input.originRecordId, input.sourceRevisionId);
   // I-79: the amounts are the calculation's. Amounts sent with the request are a check on it, never a replacement.
   const computed = await computeArrears(tx, grant.companyId, input.originRecordId, input.sourceRevisionId);
+  const covered = await coveredDays(tx, grant.companyId, input.originRecordId, input.sourceRevisionId);
   if (computed.length === 0) throw new HttpError(422, 'NO_DIFFERENCE', 'This salary revision leaves no difference for that payroll record');
   if (input.lines) {
     const sent = input.lines.map((l) => ({ code: l.componentCode.trim().toUpperCase(), amount: checkSigned(l.amount, origin.minor, 'amount') }));
@@ -224,9 +317,25 @@ export async function proposeArrears(tx: Queryable, grant: AccessGrant, input: A
   const transactionId = await newTransaction(tx, grant.companyId, ARREARS_KIND, origin.employee_id, 'SUBMITTED', grant.userId);
   const id = (
     await tx.query<{ id: string }>(
-      `insert into payroll_arrears_case (company_id, employee_id, transaction_id, source_arrangement_id, origin_payroll_record_id, origin_run_id, origin_period_id, currency_code, reason, submit_key, state, follows_case_id, created_by, updated_by)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'SUBMITTED', $11, $12, $12) returning id`,
-      [grant.companyId, origin.employee_id, transactionId, input.sourceRevisionId, input.originRecordId, origin.run_id, origin.period_id, origin.currency_code, reason, key, prior[0]?.id ?? null, grant.userId],
+      `insert into payroll_arrears_case (company_id, employee_id, transaction_id, source_arrangement_id, origin_payroll_record_id, origin_run_id, origin_period_id, currency_code, reason, submit_key, state, follows_case_id,
+                                         covered_from, covered_to, created_by, updated_by)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'SUBMITTED', $11, $12, $13, $14, $14) returning id`,
+      [
+        grant.companyId,
+        origin.employee_id,
+        transactionId,
+        input.sourceRevisionId,
+        input.originRecordId,
+        origin.run_id,
+        origin.period_id,
+        origin.currency_code,
+        reason,
+        key,
+        prior[0]?.id ?? null,
+        covered.covered_from,
+        covered.covered_to,
+        grant.userId,
+      ],
     )
   ).rows[0]!.id;
   for (const l of lines) {
@@ -241,7 +350,15 @@ export async function proposeArrears(tx: Queryable, grant: AccessGrant, input: A
     'PROPOSE',
     null,
     {
-      operational: { sourceRevisionId: input.sourceRevisionId, originRecordId: input.originRecordId, periodCode: origin.period_code, state: 'SUBMITTED', lineCount: lines.length },
+      operational: {
+        sourceRevisionId: input.sourceRevisionId,
+        originRecordId: input.originRecordId,
+        periodCode: origin.period_code,
+        coveredFrom: covered.covered_from,
+        coveredTo: covered.covered_to,
+        state: 'SUBMITTED',
+        lineCount: lines.length,
+      },
       amount: { lines: lines.map((l) => ({ code: l.code, amount: l.amount })), currencyCode: origin.currency_code },
     },
     reason,
@@ -264,12 +381,15 @@ export async function decideArrears(tx: Queryable, grant: AccessGrant, taskId: s
   const t = await taskTransaction(tx, grant, taskId, [ARREARS_KIND]);
   await lockTransaction(tx, t.transactionId);
   const c = (
-    await tx.query<{ id: string; employee_id: string; transaction_id: string; source_arrangement_id: string; state: string }>(
-      `select id, employee_id, transaction_id, source_arrangement_id, state from payroll_arrears_case where company_id = $1 and transaction_id = $2 for update`,
+    await tx.query<{ id: string; employee_id: string; transaction_id: string; source_arrangement_id: string; origin_payroll_record_id: string; state: string; covered_from: string | null; covered_to: string | null }>(
+      `select id, employee_id, transaction_id, source_arrangement_id, origin_payroll_record_id, state,
+              to_char(covered_from, 'YYYY-MM-DD') as covered_from, to_char(covered_to, 'YYYY-MM-DD') as covered_to
+         from payroll_arrears_case where company_id = $1 and transaction_id = $2 for update`,
       [grant.companyId, t.transactionId],
     )
   ).rows[0];
   if (!c) throw notFound();
+  await lockOriginRecord(tx, grant.companyId, c.origin_payroll_record_id);
   await assertInScope(tx, grant, c.employee_id);
   if (await priorDecision(tx, grant.companyId, input.idempotencyKey, taskId)) return { caseId: c.id, state: c.state, replayed: true };
   if (!(await taskIsPending(tx, grant, taskId))) throw new HttpError(409, 'TASK_CLOSED', 'This task has already been decided');
@@ -285,6 +405,8 @@ export async function decideArrears(tx: Queryable, grant: AccessGrant, taskId: s
       )
     ).rows[0]!;
     if (facts.superseded) throw new HttpError(409, 'SOURCE_SUPERSEDED', 'This salary revision was corrected after the case was raised; return or reject the case');
+    await assertComponentsPresent(tx, grant.companyId, c.origin_payroll_record_id, c.source_arrangement_id);
+    await assertStillValued(tx, grant.companyId, c);
     // H2 "An unresolved policy/rate/currency question blocks adjustment approval": approval needs the active valuation policy (I-79),
     // and a negative total, a recovery, needs that policy to name its recovery deduction ("Negative recovery requires an activated
     // applicable recovery policy and authorization").

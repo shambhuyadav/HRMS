@@ -7,7 +7,7 @@ import { HttpError, notFound } from '../../http/errors.js';
 import { auditDenial, requireAccess } from '../../http/guard.js';
 import { decodeUpload, downloadHeaders, type FileStore, MAX_UPLOAD_BYTES, UPLOAD_FILE_NAME } from '../../storage/files.js';
 import { type ScanProvider, scanAttachment } from '../../storage/scan.js';
-import { canAccessEmployee, resolveAccess } from '../access/authorize.js';
+import { type AccessGrant, canAccessEmployee, resolveAccess } from '../access/authorize.js';
 import { myOpenTasks } from '../workflow/engine.js';
 import { listPaymentInstructions, type PaymentListQuery } from './payment-list.js';
 import { expensePolicyRoutes } from './policies.js';
@@ -18,6 +18,7 @@ import {
   type DraftInput,
   type ExpenseDecisionInput,
   getClaim,
+  getEarlierRevisions,
   listClaims,
   listInstructions,
   listPayables,
@@ -188,13 +189,24 @@ export async function expenseRoutes(app: FastifyInstance, opts: { db: Database; 
     return withTransaction(db, (tx) => withdrawClaim(tx, grant, id));
   });
 
+  // A reviewer granted the expense reason group in the same assignment also reads the claimant's justifications and the
+  // clearance reasons (DF02, DF06).
+  const holdsReasonGroup = async (grant: AccessGrant) => {
+    const reasons = await resolveAccess(db, { userId: grant.userId, companyId: grant.companyId, assignmentId: grant.assignmentId, resource: 'expense', action: 'read', fieldGroups: ['reason'] });
+    return reasons.allowed && reasons.allowedFieldGroups.includes('reason');
+  };
+
   app.get('/expense/claims/:id', { schema: { params: idParams } }, async (request) => {
     const { id } = request.params as { id: string };
     const grant = await requireAccess(db, request, 'expense', 'read', ['operational'], { recordKey: id });
-    // A reviewer granted the expense reason group in the same assignment also reads the claimant's justifications and
-    // the clearance reasons (DF02, DF06).
-    const reasons = await resolveAccess(db, { userId: grant.userId, companyId: grant.companyId, assignmentId: grant.assignmentId, resource: 'expense', action: 'read', fieldGroups: ['reason'] });
-    return getClaim(db, grant, id, reasons.allowed && reasons.allowedFieldGroups.includes('reason'));
+    return getClaim(db, grant, id, await holdsReasonGroup(grant));
+  });
+
+  // FR-072, FR-074 (docs/03 I-94 item 1): the claim's earlier submitted revisions with their lines, under the claim's own read rules.
+  app.get('/expense/claims/:id/revisions', { schema: { params: idParams } }, async (request) => {
+    const { id } = request.params as { id: string };
+    const grant = await requireAccess(db, request, 'expense', 'read', ['operational'], { recordKey: id });
+    return getEarlierRevisions(db, grant, id, await holdsReasonGroup(grant));
   });
 
   app.get('/employees/:id/expense-claims', { schema: { params: idParams } }, async (request) => {

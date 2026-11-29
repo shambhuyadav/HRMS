@@ -4,13 +4,15 @@
 // the list they use; that list is maintained on the base kind. A list decides for the whole company, so changing one needs
 // an unrestricted company-scope assignment; reading follows row scope (C1 "search suggestions"), so a filtered assignment
 // sees only the people it covers, and an account linked to no employee is for an unrestricted assignment only.
+// Each entry has a period (FR-003 "reviewer assignments with start/end dates"; BR-005; docs/03 I-98; 0321): routing uses only the
+// entries valid on the routing date (engine.ts fallbackEntryValid), and the list shows every listed entry with its dates.
 import { writeAudit } from '../../audit/audit.js';
 import type { Queryable } from '../../db/queryable.js';
 import { HttpError, notFound } from '../../http/errors.js';
 import { reassertAccess } from '../../http/guard.js';
 import { type AccessGrant, employeeScopePredicate, SqlParams } from '../access/authorize.js';
 import { fanOut } from '../notification/dispatcher.js';
-import { isEligibleReviewer, rerouteTask, unrestrictedCompanyScope } from './engine.js';
+import { fallbackEntryValid, isEligibleReviewer, rerouteTask, unrestrictedCompanyScope } from './engine.js';
 
 /** The person behind an assignment or list entry on the business date, as `alias`, joined on `user`. */
 const linkedEmployee = (alias: string, company: string, user: string) =>
@@ -48,9 +50,14 @@ export async function listRouting(db: Queryable, grant: AccessGrant) {
   const rows = await kinds(db, grant.companyId);
   const params = new SqlParams([grant.companyId]);
   const scope = employeeScopePredicate(grant, { company: 'f.company_id', employee: 'l.employee_id' }, params);
+  // Every listed entry, a future or ended period included, so HR sees it; the period status says whether routing uses it today
+  // (IN_FORCE, the same test as engine.ts fallbackEntryValid), or not yet, or no longer.
   const lists = (
-    await db.query<{ kind: string; user_id: string; account_key: string; priority: number; active: boolean }>(
-      `select f.kind, f.user_id, u.account_key, f.priority, f.active
+    await db.query<{ kind: string; user_id: string; account_key: string; priority: number; effective_from: string; effective_to: string | null; period_status: string }>(
+      `select f.kind, f.user_id, u.account_key, f.priority, f.effective_from, f.effective_to,
+              case when ${fallbackEntryValid('f', 'hrms_business_date(f.company_id, now())')} then 'IN_FORCE'
+                   when f.effective_from > hrms_business_date(f.company_id, now()) then 'STARTS_LATER'
+                   else 'ENDED' end as period_status
          from workflow_fallback_reviewer f join user_account u on u.id = f.user_id
          ${linkedEmployee('l', 'f.company_id', 'f.user_id')}
         where f.company_id = $1 and f.active and ${scope} order by f.kind, f.priority, f.user_id`,
@@ -66,6 +73,9 @@ export async function listRouting(db: Queryable, grant: AccessGrant) {
         userId: l.user_id,
         accountKey: l.account_key,
         priority: l.priority,
+        effectiveFrom: l.effective_from,
+        effectiveTo: l.effective_to,
+        periodStatus: l.period_status,
         // A listed user who lost the decision permission is shown, so HR can repair the list (DF03).
         eligible: r.first_permission_id ? await isEligibleReviewer(db, grant.companyId, l.user_id, r.first_permission_id, null) : false,
       });
@@ -102,8 +112,20 @@ export async function listCandidates(db: Queryable, grant: AccessGrant, kind: st
   return { kind, items: rows.rows };
 }
 
-/** Replaces a base kind's list: listed users become active with their priority; others are deactivated (kept). */
-export async function setFallbackReviewers(tx: Queryable, grant: AccessGrant, kind: string, reviewers: { userId: string; priority: number }[]) {
+export interface FallbackReviewerInput {
+  userId: string;
+  priority: number;
+  /** First day on the list (company-local date). Left out: an entry already listed keeps its own, a new one starts today. */
+  effectiveFrom?: string | undefined;
+  /** First day off the list; null for none. Left out: an entry already listed keeps its own, a new one has none. */
+  effectiveTo?: string | null | undefined;
+}
+
+/**
+ * Replaces a base kind's list: listed users become active with their priority and period; others are deactivated (kept). A period
+ * ends after it starts, and a changed end is not before today, since routing never looks back (FR-003; I-98).
+ */
+export async function setFallbackReviewers(tx: Queryable, grant: AccessGrant, kind: string, reviewers: FallbackReviewerInput[]) {
   // A list routes tasks for employees across the company, so a filter or a narrower scope cannot change one.
   if (!unrestrictedCompanyScope(grant)) throw new HttpError(403, 'FORBIDDEN', 'Changing a reviewer list needs an unrestricted company-wide assignment');
   await reassertAccess(tx, grant, 'workflow', 'manage', ['operational']);
@@ -121,23 +143,42 @@ export async function setFallbackReviewers(tx: Queryable, grant: AccessGrant, ki
   // Serialise list changes per kind so concurrent edits cannot interleave.
   await tx.query(`select pg_advisory_xact_lock(hashtextextended('fallback:' || $1 || ':' || $2, 0))`, [grant.companyId, kind]);
   const before = (
-    await tx.query<{ user_id: string; priority: number }>(
-      `select user_id, priority from workflow_fallback_reviewer where company_id = $1 and kind = $2 and active order by priority, user_id`,
+    await tx.query<{ user_id: string; priority: number; effective_from: string; effective_to: string | null }>(
+      `select user_id, priority, effective_from, effective_to from workflow_fallback_reviewer where company_id = $1 and kind = $2 and active order by priority, user_id`,
       [grant.companyId, kind],
     )
   ).rows;
+  const today = (await tx.query<{ today: string }>(`select hrms_business_date($1, now())::text as today`, [grant.companyId])).rows[0]!.today;
+  const listed = new Map(before.map((b) => [b.user_id, b]));
+  const entries = reviewers.map((r) => {
+    const stored = listed.get(r.userId);
+    const effectiveFrom = r.effectiveFrom ?? stored?.effective_from ?? today;
+    const storedEnd = stored?.effective_to ?? null;
+    const effectiveTo = r.effectiveTo !== undefined ? r.effectiveTo : storedEnd;
+    // ISO dates compare as text.
+    if (effectiveTo !== null && effectiveTo <= effectiveFrom) {
+      throw new HttpError(422, 'INVALID_PERIOD', 'A reviewer’s period must end after it starts', { userId: r.userId });
+    }
+    if (effectiveTo !== null && effectiveTo !== storedEnd && effectiveTo < today) {
+      throw new HttpError(422, 'INVALID_PERIOD', 'A reviewer’s period cannot be given an end before today', { userId: r.userId });
+    }
+    return { userId: r.userId, priority: r.priority, effectiveFrom, effectiveTo };
+  });
   await tx.query(`update workflow_fallback_reviewer set active = false, updated_by = $3 where company_id = $1 and kind = $2 and active and not (user_id = any($4::uuid[]))`, [
     grant.companyId,
     kind,
     grant.userId,
     ids,
   ]);
-  for (const r of reviewers) {
+  for (const e of entries) {
     await tx.query(
-      `insert into workflow_fallback_reviewer (company_id, kind, user_id, priority, active, created_by, updated_by) values ($1, $2, $3, $4, true, $5, $5)
-       on conflict (company_id, kind, user_id) do update set priority = excluded.priority, active = true, updated_by = excluded.updated_by
-        where workflow_fallback_reviewer.priority is distinct from excluded.priority or not workflow_fallback_reviewer.active`,
-      [grant.companyId, kind, r.userId, r.priority, grant.userId],
+      `insert into workflow_fallback_reviewer (company_id, kind, user_id, priority, active, effective_from, effective_to, created_by, updated_by)
+       values ($1, $2, $3, $4, true, $6::date, $7::date, $5, $5)
+       on conflict (company_id, kind, user_id) do update
+          set priority = excluded.priority, active = true, effective_from = excluded.effective_from, effective_to = excluded.effective_to, updated_by = excluded.updated_by
+        where (workflow_fallback_reviewer.priority, workflow_fallback_reviewer.active, workflow_fallback_reviewer.effective_from, workflow_fallback_reviewer.effective_to)
+              is distinct from (excluded.priority, true, excluded.effective_from, excluded.effective_to)`,
+      [grant.companyId, kind, e.userId, e.priority, grant.userId, e.effectiveFrom, e.effectiveTo],
     );
   }
   await writeAudit(tx, {
@@ -147,10 +188,10 @@ export async function setFallbackReviewers(tx: Queryable, grant: AccessGrant, ki
     actorUserId: grant.userId,
     actingAssignmentId: grant.assignmentId,
     action: 'SET_FALLBACK',
-    before: { operational: { kind, reviewers: before.map((b) => ({ userId: b.user_id, priority: b.priority })) } },
-    after: { operational: { kind, reviewers } },
+    before: { operational: { kind, reviewers: before.map((b) => ({ userId: b.user_id, priority: b.priority, effectiveFrom: b.effective_from, effectiveTo: b.effective_to })) } },
+    after: { operational: { kind, reviewers: entries } },
   });
-  return { kind, reviewers };
+  return { kind, reviewers: entries };
 }
 
 /**

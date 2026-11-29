@@ -5,6 +5,17 @@ import { requireAccess } from '../../http/guard.js';
 import { resolveAccess } from '../access/authorize.js';
 import { enqueueBulkJob } from '../bulk/service.js';
 import { activateCycle, createCycle, createRevision, type CycleDefinitionInput, getCycle, listCycles, updateDraft } from './cycles.js';
+import {
+  activateGroupRule,
+  cancelGroupRule,
+  confirmGroupRuleEnd,
+  createGroupRule,
+  explainCycleOn,
+  GROUP_DIMENSIONS,
+  type GroupRuleInput,
+  listGroupRules,
+  proposeGroupRuleEnd,
+} from './group-rules.js';
 import { decidePlanChange, employeePlan, pendingPlanChanges, type PlanChangeInput, proposePlanChange, withdrawPlanChange } from './plans.js';
 import {
   checkReviewOpening,
@@ -56,6 +67,22 @@ const definition = {
   requiredAppraisalCycleId: { type: ['string', 'null'], format: 'uuid' },
 } as const;
 const definitionRequired = ['recurrenceBasis', 'recurrenceUnit', 'recurrenceInterval', 'compensationBasis', 'excludeNotice', 'assignmentRule', 'effectiveFrom'] as const;
+// I-95 group rules. The precedence bound is a technical input limit, not a policy.
+const groupRule = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['dimension', 'groupId', 'cycleId', 'precedence', 'effectiveFrom', 'reason'],
+  properties: {
+    dimension: { type: 'string', enum: [...GROUP_DIMENSIONS] },
+    groupId: uuid,
+    cycleId: uuid,
+    precedence: { type: 'integer', minimum: 1, maximum: 999 },
+    effectiveFrom: date,
+    effectiveTo: date,
+    reason: { ...reason, pattern: '\\S' },
+  },
+} as const;
+const versionBody = { type: 'object', additionalProperties: false, required: ['expectedVersion'], properties: { expectedVersion: version } } as const;
 
 export async function incrementCycleRoutes(app: FastifyInstance, opts: { db: Database }): Promise<void> {
   const { db } = opts;
@@ -164,12 +191,67 @@ export async function incrementCycleRoutes(app: FastifyInstance, opts: { db: Dat
     return openingExclusions(db, await manage(request, id), id, request.query as OpeningPageQuery);
   });
 
+  // FR-091 group rules (I-95): company configuration under the cycle duties. Drafted and ended with the cycle duty; activated, and
+  // an end confirmed, with the activation duty by someone else.
+  app.get('/increment-cycle-rules', async (request) => listGroupRules(db, await manage(request)));
+
+  app.post('/increment-cycle-rules', { schema: { body: groupRule } }, async (request, reply) => {
+    const grant = await manage(request);
+    const result = await withTransaction(db, (tx) => createGroupRule(tx, grant, request.body as GroupRuleInput));
+    reply.status(201);
+    return result;
+  });
+
+  app.post('/increment-cycle-rules/:id/cancel', { schema: { params: idParams, body: versionBody } }, async (request) => {
+    const { id } = request.params as { id: string };
+    const grant = await manage(request, id);
+    return withTransaction(db, (tx) => cancelGroupRule(tx, grant, id, (request.body as { expectedVersion: number }).expectedVersion));
+  });
+
+  app.post('/increment-cycle-rules/:id/activate', { schema: { params: idParams, body: versionBody } }, async (request) => {
+    const { id } = request.params as { id: string };
+    const grant = await requireAccess(db, request, 'increment_cycle', 'activate', ['operational'], { requireAll: true, recordKey: id });
+    return withTransaction(db, (tx) => activateGroupRule(tx, grant, id, (request.body as { expectedVersion: number }).expectedVersion));
+  });
+
+  app.post(
+    '/increment-cycle-rules/:id/end',
+    {
+      schema: {
+        params: idParams,
+        body: { type: 'object', additionalProperties: false, required: ['effectiveTo', 'reason', 'expectedVersion'], properties: { effectiveTo: date, reason: { ...reason, pattern: '\\S' }, expectedVersion: version } },
+      },
+    },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      const grant = await manage(request, id);
+      return withTransaction(db, (tx) => proposeGroupRuleEnd(tx, grant, id, request.body as { effectiveTo: string; reason: string; expectedVersion: number }));
+    },
+  );
+
+  app.post('/increment-cycle-rules/:id/confirm-end', { schema: { params: idParams, body: versionBody } }, async (request) => {
+    const { id } = request.params as { id: string };
+    const grant = await requireAccess(db, request, 'increment_cycle', 'activate', ['operational'], { requireAll: true, recordKey: id });
+    return withTransaction(db, (tx) => confirmGroupRuleEnd(tx, grant, id, (request.body as { expectedVersion: number }).expectedVersion));
+  });
+
   // DB102 plan: the cycle followed, the next review, revisions and change proposals (reasons with the reason grant).
   app.get('/employees/:id/increment-plan', { schema: { params: idParams } }, async (request) => {
     const { id } = request.params as { id: string };
     const grant = await requireAccess(db, request, 'increment', 'read', ['operational', 'reason'], { requireGroups: ['operational'], recordKey: id });
     return employeePlan(db, grant, id);
   });
+
+  // FR-091 (I-95): which cycle the employee follows on a date (today by default) and why: plan, group rule or company default.
+  app.get(
+    '/employees/:id/increment-cycle',
+    { schema: { params: idParams, querystring: { type: 'object', additionalProperties: false, properties: { on: date } } } },
+    async (request) => {
+      const { id } = request.params as { id: string };
+      const grant = await requireAccess(db, request, 'increment', 'read', ['operational'], { requireAll: true, recordKey: id });
+      return explainCycleOn(db, grant, id, (request.query as { on?: string }).on ?? grant.businessDate);
+    },
+  );
 
   app.post(
     '/employees/:id/increment-plan/changes',

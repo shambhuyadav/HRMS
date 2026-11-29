@@ -17,7 +17,7 @@ import { type Database, withTransaction } from '../../db/transaction.js';
 import { loadFilters, withinAdministrativeScope } from '../access/admin.js';
 import { type AccessGrant, canAccessEmployee, resolveAccess, taskDelegationLive } from '../access/authorize.js';
 import { MODULE_EVENT_DESCRIBERS } from '../events-registry.js';
-import { usersCoveringEmployee } from '../workflow/engine.js';
+import { fallbackEntryValid, usersCoveringEmployee } from '../workflow/engine.js';
 import { DEFAULT_EMAIL_SUBJECT, emailContentRefusal, emailData, emailSubjectLine } from './email-content.js';
 
 interface OutboxRow {
@@ -596,15 +596,16 @@ async function recipients(tx: Queryable, companyId: string, selector: string, ev
     case 'BENEFICIARY_USER':
       return ev.beneficiaryUserId ? [ev.beneficiaryUserId] : [];
     case 'FALLBACK_REVIEWERS': {
-      // Escalations inform the explicit fallback list; they grant no authority and change no state (DF03).
+      // Escalations inform the explicit fallback list, its entries valid today (FR-003; I-98); they grant no authority and change no state (DF03).
       const kind =
         ev.fallbackKind ??
         (ev.transactionId ? (await tx.query<{ kind: string }>(`select kind from business_transaction where company_id = $1 and id = $2`, [companyId, ev.transactionId])).rows[0]?.kind : undefined);
       if (!kind) return [];
       const listed = (
         await tx.query<{ u: string }>(
-          `select user_id as u from workflow_fallback_reviewer
-            where company_id = $1 and kind = (select coalesce(routing_kind, kind) from transaction_kind where kind = $2) and active order by priority`,
+          `select f.user_id as u from workflow_fallback_reviewer f
+            where f.company_id = $1 and f.kind = (select coalesce(routing_kind, kind) from transaction_kind where kind = $2)
+              and ${fallbackEntryValid('f', 'hrms_business_date($1, now())')} order by f.priority`,
           [companyId, kind],
         )
       ).rows.map((x) => x.u);
@@ -799,7 +800,7 @@ interface NoticeRule {
 }
 
 /** A rule that applies to events recorded now (alias r). */
-const RULE_IN_FORCE = `r.active and r.publication_state = 'PUBLISHED' and r.effective_from <= now() and (r.effective_to is null or r.effective_to > now())`;
+export const RULE_IN_FORCE =`r.active and r.publication_state = 'PUBLISHED' and r.effective_from <= now() and (r.effective_to is null or r.effective_to > now())`;
 
 /** Records the event; answers its id, or undefined when its key was already recorded. */
 async function recordEvent(tx: Queryable, companyId: string, eventKey: string, occurrenceDate: string | null, ev: EventSpec): Promise<string | undefined> {

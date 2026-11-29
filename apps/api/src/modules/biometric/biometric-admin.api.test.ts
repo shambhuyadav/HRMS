@@ -45,7 +45,16 @@ describe('biometric administration', () => {
     await h.setStatus(A, e.id, 'ACTIVE_CONFIRMED');
     return e.id as string;
   };
-  const profile = async (opts: { timezone?: string; timestampRule?: string; active?: boolean } = {}) => {
+  /** One synthetic sample of FIELDS, its time written as the revision's timestamp rule reads it. */
+  const sampleFor = (timestampRule = 'ISO_WITH_OFFSET') => punch('SAMPLE-1', timestampRule === 'ISO_WITH_OFFSET' ? '2026-03-02T09:00:00+05:30' : '2026-03-02 09:00:00', 'sample-1');
+  const preview = (mappingId: string, records: unknown[]) => h.call(admin, 'POST', `/v1/biometric/mappings/${mappingId}/preview`, { records });
+  /** BR-035 (I-96 item 3): a passing safe preview of the revision, which its approval and its profile's activation need. */
+  const passPreview = async (mappingId: string, timestampRule?: string) => {
+    const res = await preview(mappingId, [sampleFor(timestampRule)]);
+    expect(res.json(), res.body).toMatchObject({ passed: true });
+  };
+  /** A profile with one mapping revision: previewed, approved and active, unless `active` is false or it stays a `draft` (no preview, not approved). */
+  const profile = async (opts: { timezone?: string; timestampRule?: string; active?: boolean; draft?: boolean } = {}) => {
     const code = uniq('P').replace(/[^A-Z0-9]/gi, '').toUpperCase().slice(0, 30);
     const p = await h.call(admin, 'POST', '/v1/biometric/profiles', {
       code,
@@ -62,6 +71,8 @@ describe('biometric administration', () => {
     const m = await h.call(admin, 'POST', `/v1/biometric/profiles/${id}/mappings`, { dedupeStrategy: 'PROVIDER_EVENT_KEY', timestampRule: opts.timestampRule ?? 'ISO_WITH_OFFSET', effectiveFrom: FROM, fields: FIELDS });
     expect(m.statusCode, m.body).toBe(201);
     const mappingId = m.json().mappingRevisionId as string;
+    if (opts.draft) return { id, code, mappingId };
+    await passPreview(mappingId, opts.timestampRule);
     expect((await h.call(admin2, 'POST', `/v1/biometric/mappings/${mappingId}/approve`)).statusCode).toBe(200);
     if (opts.active !== false) expect((await h.call(admin, 'POST', `/v1/biometric/profiles/${id}/activate`)).statusCode).toBe(200);
     return { id, code, mappingId };
@@ -231,6 +242,7 @@ describe('biometric administration', () => {
 
       const next = await h.call(admin, 'POST', `/v1/biometric/profiles/${p.id}/mappings`, { dedupeStrategy: 'PROVIDER_EVENT_KEY', timestampRule: 'ISO_WITH_OFFSET', effectiveFrom: '2026-02-01T00:00:00Z', fields: FIELDS });
       const nextId = next.json().mappingRevisionId as string;
+      await passPreview(nextId);
       expect((await h.call(admin2, 'POST', `/v1/biometric/mappings/${nextId}/approve`)).statusCode).toBe(200);
       const revisions = await h.db.query<{ revision: number; to: Date | null }>(`select revision, effective_to as to from biometric_mapping_revision where profile_id = $1 order by revision`, [p.id]);
       expect(revisions.rows.map((r) => [r.revision, r.to?.toISOString() ?? null])).toEqual([
@@ -245,7 +257,79 @@ describe('biometric administration', () => {
 
       // Starting no later than the revision in force cannot take over from it: approved revisions never overlap.
       const early = await h.call(admin, 'POST', `/v1/biometric/profiles/${p.id}/mappings`, { dedupeStrategy: 'PROVIDER_EVENT_KEY', timestampRule: 'ISO_WITH_OFFSET', effectiveFrom: '2026-01-15T00:00:00Z', fields: FIELDS });
+      await passPreview(early.json().mappingRevisionId);
       expect((await h.call(admin2, 'POST', `/v1/biometric/mappings/${early.json().mappingRevisionId}/approve`)).json().error).toBe('OVERLAPPING_PERIOD');
+    });
+  });
+
+  describe('a passing safe preview before a revision or profile takes effect (BR-035; DF09; DF13; I-96 item 3)', () => {
+    const approve = (mappingId: string) => h.call(admin2, 'POST', `/v1/biometric/mappings/${mappingId}/approve`);
+    const activate = (profileId: string) => h.call(admin, 'POST', `/v1/biometric/profiles/${profileId}/activate`);
+    const failingSample = (id: string) => ({ u: 'SAMPLE-2', t: 'not-a-time', d: 'in', id });
+
+    it('BR-035: approval and activation are refused without a passing preview of that revision; a failed preview does not count; a pass allows both', async () => {
+      const p = await profile({ draft: true });
+      expect((await approve(p.mappingId)).json().error).toBe('PREVIEW_REQUIRED');
+
+      // One sample that does not map fails the preview; so does a preview of no sample, which proves nothing.
+      const partly = (await preview(p.mappingId, [sampleFor(), failingSample('s2')])).json();
+      expect(partly).toMatchObject({ passed: false, results: [{ ok: true }, { ok: false, code: 'INVALID_TIMESTAMP' }] });
+      expect((await preview(p.mappingId, [])).json()).toMatchObject({ passed: false, results: [] });
+      expect((await approve(p.mappingId)).json().error).toBe('PREVIEW_REQUIRED');
+
+      await passPreview(p.mappingId);
+      expect((await approve(p.mappingId)).statusCode).toBe(200);
+
+      // The latest preview of the revision in force decides: a later failure withdraws the pass until another preview passes.
+      expect((await preview(p.mappingId, [failingSample('s3')])).json().passed).toBe(false);
+      expect((await activate(p.id)).json().error).toBe('PREVIEW_REQUIRED');
+      expect(await h.one(`select active from biometric_profile where id = $1`, [p.id])).toEqual({ active: false });
+      expect((await h.call(admin, 'GET', `/v1/biometric/profiles/${p.id}/mappings`)).json().items).toMatchObject([{ previewPassed: false }]);
+      await passPreview(p.mappingId);
+      expect((await activate(p.id)).statusCode).toBe(200);
+      expect((await h.call(admin, 'GET', `/v1/biometric/profiles/${p.id}/mappings`)).json().items).toMatchObject([{ previewPassed: true }]);
+
+      // Every preview is kept, as counts only, and none applied an attendance event (DF13).
+      const kept = await h.db.query(`select record_count, mapped_count, passed from biometric_mapping_preview where mapping_revision_id = $1 order by created_at`, [p.mappingId]);
+      expect(kept.rows).toEqual([
+        { record_count: 2, mapped_count: 1, passed: false },
+        { record_count: 0, mapped_count: 0, passed: false },
+        { record_count: 1, mapped_count: 1, passed: true },
+        { record_count: 1, mapped_count: 0, passed: false },
+        { record_count: 1, mapped_count: 1, passed: true },
+      ]);
+      expect(await punches(p.id)).toBe(0);
+    });
+
+    it('BR-035: a preview counts for its own revision only: a new revision needs its own before approval', async () => {
+      const p = await profile();
+      const next = await h.call(admin, 'POST', `/v1/biometric/profiles/${p.id}/mappings`, { dedupeStrategy: 'PROVIDER_EVENT_KEY', timestampRule: 'ISO_WITH_OFFSET', effectiveFrom: '2026-02-01T00:00:00Z', fields: FIELDS });
+      const nextId = next.json().mappingRevisionId as string;
+      expect((await approve(nextId)).json().error).toBe('PREVIEW_REQUIRED');
+      expect((await h.one<{ to: Date | null }>(`select effective_to as to from biometric_mapping_revision where id = $1`, [p.mappingId])).to).toBeNull(); // nothing closed
+      await passPreview(nextId);
+      expect((await approve(nextId)).statusCode).toBe(200);
+    });
+
+    it('BR-035: the database refuses an approval or an activation without a passing preview, and keeps every preview as written (0340)', async () => {
+      const p = await profile({ draft: true });
+      const approveDirectly = () => h.db.query(`update biometric_mapping_revision set approved_by = $2, approved_at = now() where id = $1`, [p.mappingId, admin2.user]);
+      const activateDirectly = () => h.db.query(`update biometric_profile set active = true where id = $1`, [p.id]);
+      await expect(approveDirectly()).rejects.toMatchObject({ code: '23514', constraint: 'biometric_mapping_approval_previewed' });
+      await passPreview(p.mappingId);
+      expect((await approveDirectly()).rowCount).toBe(1);
+
+      await preview(p.mappingId, [failingSample('s4')]);
+      await expect(activateDirectly()).rejects.toMatchObject({ code: '23514', constraint: 'biometric_profile_activation_previewed' });
+      await passPreview(p.mappingId);
+      expect((await activateDirectly()).rowCount).toBe(1);
+
+      await expect(h.db.query(`update biometric_mapping_preview set passed = true, mapped_count = record_count where mapping_revision_id = $1 and not passed`, [p.mappingId])).rejects.toThrow();
+      await expect(h.db.query(`delete from biometric_mapping_preview where mapping_revision_id = $1`, [p.mappingId])).rejects.toThrow();
+      await expect(h.db.query(`insert into biometric_mapping_preview (company_id, profile_id, mapping_revision_id, record_count, mapped_count, passed, created_by) values ($1, $2, $3, 0, 0, true, $4)`, [A.id, p.id, p.mappingId, admin.user])).rejects.toMatchObject({
+        code: '23514',
+        constraint: 'biometric_mapping_preview_passed_rule',
+      });
     });
   });
 

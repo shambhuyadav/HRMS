@@ -81,7 +81,7 @@ function NewProfile({ onChanged }: { onChanged: () => void }) {
           Create profile
         </Button>
       </FormGrid>
-      <Hint>Enter references to the private store, never a secret itself; they are not shown again. A new profile stays disabled until it is activated with an approved mapping.</Hint>
+      <Hint>Enter references to the private store, never a secret itself; they are not shown again. A new profile stays disabled until it is activated with an approved mapping whose latest preview passed.</Hint>
       <Refusal error={create.error} />
     </Section>
   );

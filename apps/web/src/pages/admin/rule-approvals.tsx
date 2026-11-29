@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { api, ApiError } from '../../api';
 import { useSession } from '../../session';
 import { Empty, ErrorNote, Section } from '../../ui';
-import { localDateTime } from './notification-rules';
+import { localDateTime, type RuleTiming, timingWords } from './notification-rules';
 
 // ---------------------------------------------------------------------------------------------------------
 // C6 "publication and mandatory notification settings require business owner approval" (0133): someone other than the author
@@ -17,7 +17,7 @@ import { localDateTime } from './notification-rules';
 
 export const APPROVE_RULES = 'notification.approve_rules.operational';
 
-interface RuleProposal {
+interface RuleProposal extends RuleTiming {
   id: string;
   code: string;
   revision: number;
@@ -32,6 +32,29 @@ interface RuleProposal {
   currentActive: boolean | null;
   currentSubjectTemplate: string | null;
   currentBodyTemplate: string | null;
+  /** I-98: the reminder timing of the revision in force, beside the proposed one. */
+  currentWaitBusinessDays?: number | null;
+  currentLeadDays?: number[] | null;
+  currentOverdueEveryDays?: number | null;
+}
+
+/** The reminder timing in force and the proposed one, in words, when the proposal changes it (I-98); nothing otherwise. */
+function TimingChange({ proposal }: { proposal: RuleProposal }) {
+  const proposed = timingWords(proposal);
+  const now = timingWords({ waitBusinessDays: proposal.currentWaitBusinessDays, leadDays: proposal.currentLeadDays, overdueEveryDays: proposal.currentOverdueEveryDays });
+  if (proposed === null || proposed === now) return null;
+  return (
+    <>
+      <div>
+        <dt>Timing now</dt>
+        <dd>{now ?? '—'}</dd>
+      </div>
+      <div>
+        <dt>Proposed timing</dt>
+        <dd>{proposed}</dd>
+      </div>
+    </>
+  );
 }
 
 function RuleProposalDecision({ proposal, onDone }: { proposal: RuleProposal; onDone: () => void }) {
@@ -120,6 +143,7 @@ export function NotificationRuleApprovalsPage() {
                   <dd>{p.active ? 'switched on' : 'switched off'}</dd>
                 </div>
               ) : null}
+              <TimingChange proposal={p} />
             </dl>
             <RuleProposalDecision proposal={p} onDone={() => void qc.invalidateQueries({ queryKey: key })} />
           </li>

@@ -231,7 +231,10 @@ describe.runIf(isModuleActive('appraisal'))('appraisal process rules decided und
     await expect(h.db.query(`update appraisal set goals_reviewed_by = null, goals_reviewed_at = null where id = $1`, [v.id])).rejects.toMatchObject({ code: '23514' });
   });
 
-  it('FR-041: an upload awaits the employee submission without KRA review (mode 0), the review of someone other than the importer with it (mode 1), and is never treated as reviewed (mode 2)', async () => {
+  // FR-041's acceptance also names a mode 2, "treated as reviewed". It is absent on purpose: Appendix F F1 says an upload "creates DRAFT
+  // and never silently substitutes for human approval", and the source's unexplained upload values are not copied (goal-import.ts;
+  // docs/03 I-77 item 3). So only modes 0 and 1 are checked here; the mode 1 part shows that an upload is not taken as reviewed.
+  it('FR-041: an upload awaits the employee submission without KRA review (mode 0) and, with it, a review by someone other than the importer (mode 1), so it is never treated as reviewed', async () => {
     const reviewing = await openCycle(h, w, { goalReviewRequired: true });
     const plainCycle = await openCycle(h, w);
     const zero = await appraisee('Synthetic Upload Mode Zero');

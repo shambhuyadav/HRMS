@@ -7,10 +7,17 @@
 // (statutory/income-tax.ts). Without an active pack nothing is valued (NOT_CONFIGURED). Part A (the employer's TAN, the challans and the
 // TRACES certificate number) comes from TRACES, an outside input, so no Form 16 is issued (FR-107 stays blocked) and this is the
 // reviewer's working data, never the certificate. Figures follow the pack under review: "to be validated against the law in force".
+//
+// I-93 (decided under owner delegation, 6 Nov 2026): Part B reads the approved tax inputs of the year exactly as the TDS does, through
+// the same statutory/evaluate.ts approvedYearFacts, so it reconciles to the tax computed and deducted: salary paid here before go-live
+// and the year's perquisites join the gross salary, the tax deducted before go-live joins the TDS deducted, an approved earlier-employer
+// past salary replaces the Form 12B figures proved, and approved tax adjustments give the tax due. Each appears only when approved, so
+// without any the figures are as before.
 import type { Queryable } from '../../db/queryable.js';
 import { HttpError } from '../../http/errors.js';
 import type { AccessGrant } from '../access/authorize.js';
 import { assertInScope, assertNotSelf } from '../payroll/common.js';
+import { approvedYearFacts, earlierEmployment, PREVIOUS_FROM_TAX_INPUT, taxDueOf } from '../statutory/evaluate.js';
 import {
   dec,
   HRA_RENT_CATEGORIES,
@@ -78,9 +85,11 @@ export async function form16PartB(db: Queryable, grant: AccessGrant, employeeId:
   const settlementGross = settledSum((l) => l.kind === 'EARNING' && l.treatment !== 'NON_TAXABLE' && dec(l.amount) > 0n);
   const settlementExempt = settledSum((l) => l.kind === 'EARNING' && l.treatment === 'NON_TAXABLE' && dec(l.amount) > 0n);
   const settlementTds = -settledSum((l) => l.kind === 'DEDUCTION' && l.rule_pack_code === 'TDS');
-  const gross = sum((l) => l.head_type === 'EARNING' && l.treatment !== 'NON_TAXABLE') + settlementGross;
+  // I-93: this employer's salary and tax of the year outside its payroll here (before go-live, perquisites), approved values only.
+  const approved = await approvedYearFacts(db, grant.companyId, employeeId, fiscalYear);
+  const gross = sum((l) => l.head_type === 'EARNING' && l.treatment !== 'NON_TAXABLE') + settlementGross + approved.salaryOutsidePayroll;
   const exempt = sum((l) => l.head_type === 'EARNING' && l.treatment === 'NON_TAXABLE') + settlementExempt;
-  const tds = sum((l) => l.head_type === 'DEDUCTION' && l.rule_pack_code === 'TDS') + settlementTds;
+  const tds = sum((l) => l.head_type === 'DEDUCTION' && l.rule_pack_code === 'TDS') + settlementTds + approved.tdsOutsidePayroll;
   const months = (
     await db.query<{ n: number }>(
       `select count(distinct ru.period_id)::int as n from payroll_record rec join payroll_run ru on ru.company_id = rec.company_id and ru.id = rec.run_id and ru.state = 'PROCESSED_LOCKED'
@@ -96,6 +105,9 @@ export async function form16PartB(db: Queryable, grant: AccessGrant, employeeId:
     tdsDeducted: text(tds),
     // Included in the figures above; null without a final settlement paid this year.
     finalSettlement: settled.length > 0 ? { taxableSalary: text(settlementGross), exemptAllowances: text(settlementExempt), tdsDeducted: text(settlementTds) } : null,
+    // I-93: included in the figures above; present only when approved.
+    ...(approved.beforeGoLive ? { beforeGoLive: { taxableSalary: text(approved.beforeGoLive.salary), tdsDeducted: text(approved.beforeGoLive.tds) } } : {}),
+    ...(approved.perquisites > 0n ? { perquisites: text(approved.perquisites) } : {}),
   };
   const partA = { status: 'NOT_AVAILABLE', reason: 'Part A (the employer TAN, the challans and the certificate number) comes from TRACES, an outside input; no Form 16 is issued here.' };
   // The INCOME_TAX revision active on the year's first day (two people validated and activated it).
@@ -129,9 +141,10 @@ export async function form16PartB(db: Queryable, grant: AccessGrant, employeeId:
   // received (HRA_RULE_2A) and the salary for HRA (SALARY_FOR_HRA) of the payroll and settlement counted above.
   const deductions = claimed.filter((d) => !isNotADeduction(d.categoryCode));
   const rentLines = claimed.filter((d) => HRA_RENT_CATEGORIES[d.categoryCode]);
-  // An earlier employment this year (Form 12B), as proved: its salary joins the year's, its tax what was deducted.
+  // An earlier employment this year (Form 12B), as proved, or as an approved upload in its place (I-93): its salary joins the year's,
+  // its tax what was deducted.
   const provedOf = (code: string) => claimed.filter((d) => d.categoryCode === code).reduce((s, d) => s + dec(d.amount), 0n);
-  const previous = { salary: provedOf(PREVIOUS_EMPLOYMENT_CATEGORIES.salary), tds: provedOf(PREVIOUS_EMPLOYMENT_CATEGORIES.tds) };
+  const previous = earlierEmployment(approved, { salary: provedOf(PREVIOUS_EMPLOYMENT_CATEGORIES.salary), tds: provedOf(PREVIOUS_EMPLOYMENT_CATEGORIES.tds) });
   const paidOn = (treatment: string) =>
     sum((l) => l.head_type === 'EARNING' && l.treatment === treatment) + settledSum((l) => l.kind === 'EARNING' && l.treatment === treatment && dec(l.amount) > 0n);
   const hra =
@@ -147,6 +160,8 @@ export async function form16PartB(db: Queryable, grant: AccessGrant, employeeId:
   const nps = withEmployerNpsLimit(params.regimes[regime], deductions, paidOn('SALARY_FOR_HRA'));
   const income = taxableIncome(params, regime, text(gross + previous.salary - dec(hra?.exemption ?? '0')), nps.deductions);
   const tax = incomeTax(params, regime, income.taxable);
+  // I-93: the year's tax with its approved adjustments, as the TDS recovers it.
+  const taxDue = taxDueOf(tax.total, approved);
   return {
     fiscalYear,
     employeeId,
@@ -155,8 +170,9 @@ export async function form16PartB(db: Queryable, grant: AccessGrant, employeeId:
     regime,
     regimeSource: facts.regimeCode ? 'DECLARATION' : 'DEFAULT',
     salary,
-    // Form 12B as proved; null without an earlier employment this year.
-    previousEmployment: previous.salary > 0n || previous.tds > 0n ? { salary: text(previous.salary), tds: text(previous.tds) } : null,
+    // Form 12B as proved, or the approved upload in its place (with its source); null without an earlier employment this year.
+    previousEmployment:
+      previous.salary > 0n || previous.tds > 0n ? { salary: text(previous.salary), tds: text(previous.tds), ...(approved.previousEmployer ? { source: PREVIOUS_FROM_TAX_INPUT } : {}) } : null,
     // s.10(13A): null where no rent was proved or the regime has no such exemption.
     hraExemption: hra,
     standardDeduction: income.standardDeduction,
@@ -164,8 +180,10 @@ export async function form16PartB(db: Queryable, grant: AccessGrant, employeeId:
     deductionsAllowed: income.deductionsAllowed,
     taxableIncome: income.taxable,
     tax,
+    // I-93: only when an adjustment is approved: the adjustments and the tax due with them.
+    ...(approved.adjustment !== 0n ? { taxAdjustment: text(approved.adjustment), taxDue } : {}),
     // Positive: still due; negative: deducted beyond the year's tax (the employee claims it in the return). An earlier employer's tax counts.
-    balance: text(dec(tax.total) - tds - previous.tds),
+    balance: text(dec(taxDue) - tds - previous.tds),
     partA,
   };
 }

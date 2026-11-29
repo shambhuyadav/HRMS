@@ -12,6 +12,7 @@ import { type AccessGrant, assertNotOwnRecord, canAccessEmployee, employeeScopeP
 import { UnitFailure } from '../bulk/retry.js';
 import { halfWeeklyOffSql, holidaySql, weeklyOffSql } from '../shift/calendar.js';
 import { type AttendanceStatus, carriesOvertime, carriesShiftFlags, type DayInput, evaluateDay, type OvertimeRule } from './evaluate.js';
+import { queueLatePunches } from './late-punches.js';
 
 const ACTIVE_STATUSES = ['ACTIVE_PROBATION', 'ACTIVE_CONFIRMED', 'NOTICE'];
 /** Statuses after the employment ended: such an employee is processed only up to an approved last working date. */
@@ -97,8 +98,12 @@ const REVISION_COLUMNS = `company_id, attendance_record_id, prior_version, shift
   status_id, exception_code, amended, calculation_count, cause, bulk_job_id, amendment_id, actor_id, created_by, late_minutes, overtime_candidate_minutes, early_departure_minutes`;
 
 async function evaluateEmployeeDay(tx: Queryable, grant: AccessGrant, jobId: string, employeeId: string, day: string): Promise<Outcome> {
-  // First: a locked day is not even evaluated, so a policy problem elsewhere in the month cannot fail the run for it.
-  if (await dayUsedByProcessedPayroll(tx, grant.companyId, employeeId, day)) return 'SKIPPED_LOCKED';
+  // First: a locked day is not even evaluated, so a policy problem elsewhere in the month cannot fail the run for it. Its punches
+  // stored after the payroll froze go to HR's queue instead (BR-037; I-96 item 2; late-punches.ts).
+  if (await dayUsedByProcessedPayroll(tx, grant.companyId, employeeId, day)) {
+    await queueLatePunches(tx, grant, jobId, employeeId, day);
+    return 'SKIPPED_LOCKED';
+  }
   const policy = await selectAttendancePolicy(tx, grant.companyId, employeeId, day);
   if (!policy) return 'NO_POLICY';
 
@@ -375,7 +380,8 @@ async function recordNoPolicy(tx: Queryable, grant: AccessGrant, jobId: string, 
  * nothing, so a chunk that is rolled back and run again has no double effect; a chunk run again after it committed
  * finds the employees this job already found without a policy, counts them as before (the totals it starts from are
  * those before the chunk) and neither evaluates nor writes them again. A day a processed payroll used is skipped and
- * counted (SKIPPED_LOCKED; BR-037, BR-047). An employee whose evaluation fails is named on the failure (UnitFailure), so
+ * counted (SKIPPED_LOCKED; BR-037, BR-047), and its late punches are queued for HR, once each (late-punches.ts). An employee
+ * whose evaluation fails is named on the failure (UnitFailure), so
  * the job can list them after the chunk's rollback (FR-022).
  */
 export async function processDateChunk(

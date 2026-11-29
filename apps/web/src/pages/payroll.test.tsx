@@ -77,6 +77,7 @@ const TEMPLATE_ACTIVATE = 'payroll_bank_template.activate.operational';
 const REPORT_READ = 'payroll_report.read.amount';
 const REPORT_EXPORT = 'payroll_report.export.amount';
 const STATUTORY_READ = 'payroll_statutory.read.operational';
+const GL_MAPPING_READ = 'payroll_gl_mapping.read.operational';
 const LOAN_REQUEST = 'payroll_loan.request.loan';
 const LOAN_DISBURSE = 'payroll_loan.disburse.loan';
 const LOAN_RECOVER = 'payroll_loan.recover.loan';
@@ -2584,8 +2585,11 @@ describe('bank file templates', () => {
 
 describe('payroll reports', () => {
   const header = { id: RUN, periodCode: '2026-10', revision: 1, state: 'PROCESSED_LOCKED', currencyCode: 'INR', lockVersion: 1, processedAt: '2026-10-28T08:00:00.000Z' };
+  // The run's salary JV (payroll-extras/jv.ts) while no GL mapping is in force: an answer about the configuration, not a refusal.
+  const voucher = { periodCode: '2026-10', voucherDate: '2026-10-31', currencyCode: 'INR', runState: 'PROCESSED_LOCKED' };
+  const noVoucher: Handler = [200, { ...voucher, status: 'NOT_CONFIGURED', reason: 'NO_GL_MAPPING', missing: [], mappingRevision: null, lines: [], totals: null }];
 
-  it('shows the register, the reconciliation and the comparison exactly as returned, and the JV as not configured', async () => {
+  it('shows the register, the reconciliation and the comparison exactly as returned, and the JV as not configured without a GL mapping (FR-038)', async () => {
     serve({
       [`GET /v1/payroll-outputs/runs/${RUN}/register`]: [
         200,
@@ -2609,7 +2613,7 @@ describe('payroll reports', () => {
         },
       ],
       [`GET /v1/payroll-outputs/runs/${RUN}/comparison`]: [200, { runId: RUN, basis: 'RUN', priorPeriodCode: '2026-09', items: [{ componentCode: 'BASIC', headType: 'EARNING', current: '30000.0000', prior: '29000.0000', difference: '1000.0000' }] }],
-      [`GET /v1/payroll-outputs/runs/${RUN}/journal`]: refusal(409, 'NOT_CONFIGURED', 'No chart mapping', { code: 'JV_CHART_MAPPING_NOT_CONFIGURED' }),
+      [`GET /v1/payroll-outputs/runs/${RUN}/journal`]: noVoucher,
     });
     renderScreen(`/payroll/runs/${RUN}/reports`, [REPORT_READ]);
     const register = await section('Payroll register');
@@ -2639,7 +2643,9 @@ describe('payroll reports', () => {
     await waitFor(() => expect(cells(rowWith(within(comparison).getByRole('table', { name: 'Prior-period comparison' }), 'BASIC'))).toEqual(['BASIC', 'Earning', 'INR 30,000.00', 'INR 29,000.00', 'INR 1,000.00']));
     const jv = await section('Journal voucher');
     await waitFor(() => expect(jv.textContent).toContain('Not configured'));
-    expect(jv.textContent).toContain('A journal voucher needs an approved chart-of-accounts mapping for the payroll heads.');
+    expect(jv.textContent).toContain('No GL mapping is in force for this period, so no voucher is produced.');
+    // Without the GL mapping duty the mapping page is not offered.
+    expect(within(jv).queryByRole('link', { name: 'GL mapping and salary JV' })).toBeNull();
     expect(callsTo('GET', `/v1/payroll-outputs/runs/${RUN}/register`)).toHaveLength(1);
     // Reading is not exporting: no export without the export key.
     expect(screen.queryByRole('form', { name: /^Export the / })).toBeNull();
@@ -2670,7 +2676,7 @@ describe('payroll reports', () => {
         },
       ],
       [`GET /v1/payroll-outputs/runs/${RUN}/comparison`]: [200, { runId: RUN, basis: 'RUN', priorPeriodCode: null, items: [] }],
-      [`GET /v1/payroll-outputs/runs/${RUN}/journal`]: refusal(409, 'NOT_CONFIGURED', 'No chart mapping', { code: 'JV_CHART_MAPPING_NOT_CONFIGURED' }),
+      [`GET /v1/payroll-outputs/runs/${RUN}/journal`]: noVoucher,
     });
     renderScreen(`/payroll/runs/${RUN}/reports`, [REPORT_READ]);
     const disbursement = await section('Disbursement reconciliation');
@@ -2701,7 +2707,7 @@ describe('payroll reports', () => {
           { run: header, totals: { payable: '0.0000', held: '0.0000', reserved: '0.0000', paid: '0.0000', ready: '0.0000', reconciles: true }, manifests: [], paymentStatusSource: 'RECORDED_OUTCOME_EVIDENCE_ONLY' },
         ],
         [`GET /v1/payroll-outputs/runs/${RUN}/comparison`]: [200, { runId: RUN, basis: 'RUN', priorPeriodCode: null, items: [] }],
-        [`GET /v1/payroll-outputs/runs/${RUN}/journal`]: refusal(409, 'NOT_CONFIGURED'),
+        [`GET /v1/payroll-outputs/runs/${RUN}/journal`]: noVoucher,
         'POST /v1/reports': (c) => {
           const code = (c.body as { reportCode: string }).reportCode;
           if (code === 'PAYROLL_REGISTER') return [202, { id: EXEC_1, state: 'QUEUED', format: 'XLSX' }];
@@ -2761,7 +2767,7 @@ describe('payroll reports', () => {
         { run: header, totals: { payable: '0.0000', held: '0.0000', reserved: '0.0000', paid: '0.0000', ready: '0.0000', reconciles: true }, manifests: [], paymentStatusSource: 'RECORDED_OUTCOME_EVIDENCE_ONLY' },
       ],
       [`GET /v1/payroll-outputs/runs/${RUN}/comparison`]: [200, { runId: RUN, basis: 'RUN', priorPeriodCode: null, items: [] }],
-      [`GET /v1/payroll-outputs/runs/${RUN}/journal`]: refusal(409, 'NOT_CONFIGURED'),
+      [`GET /v1/payroll-outputs/runs/${RUN}/journal`]: noVoucher,
     };
     // Without the export key there is nothing to offer, so the section is not shown.
     serve({ ...reports });
@@ -2783,6 +2789,108 @@ describe('payroll reports', () => {
     const ready = await within(reimbursement).findByRole('status', { name: 'Export of the reimbursement register' });
     await waitFor(() => expect(ready.textContent).toContain('Ready to download · 2 rows'));
     expect(bodiesTo('POST', '/v1/reports')).toEqual([{ reportCode: 'REIMBURSEMENT_REGISTER', filters: { runId: RUN }, format: 'CSV' }]);
+  });
+
+  describe('the journal voucher of the run (FR-038 JV, CL-097, I-97 item 1)', () => {
+    const otherReports: Record<string, Handler> = {
+      [`GET /v1/payroll-outputs/runs/${RUN}/register`]: [
+        200,
+        {
+          run: header,
+          scope: 'COMPANY',
+          totals: { records: 0, earnings: '0', reimbursements: '0', deductions: '0', net: '0', employerContributions: '0', held: '0.0000', reserved: '0.0000', paid: '0.0000' },
+          items: [],
+          next: null,
+        },
+      ],
+      [`GET /v1/payroll-outputs/runs/${RUN}/disbursement`]: [
+        200,
+        { run: header, totals: { payable: '0.0000', held: '0.0000', reserved: '0.0000', paid: '0.0000', ready: '0.0000', reconciles: true }, manifests: [], paymentStatusSource: 'RECORDED_OUTCOME_EVIDENCE_ONLY' },
+      ],
+      [`GET /v1/payroll-outputs/runs/${RUN}/comparison`]: [200, { runId: RUN, basis: 'RUN', priorPeriodCode: null, items: [] }],
+    };
+    const JOURNAL = `GET /v1/payroll-outputs/runs/${RUN}/journal`;
+
+    it('FR-038 JV: shows the salary JV of the run, balanced, line by line, with its SALARY_JV export and the GL mapping page for the mapping duty', async () => {
+      const EXEC_4 = 'f0000000-0000-4000-8000-000000000004';
+      serve({
+        ...otherReports,
+        [JOURNAL]: [
+          200,
+          {
+            ...voucher,
+            status: 'READY',
+            reason: null,
+            missing: [],
+            mappingRevision: 3,
+            lines: [
+              { side: 'DEBIT', accountCode: '5100', accountName: 'Salaries', costCentre: 'ENG', componentCode: 'BASIC', narration: 'Basic, 2026-10', amount: '40000.0000' },
+              { side: 'CREDIT', accountCode: '2100', accountName: '', costCentre: '', componentCode: 'RECOVERY', narration: 'Recovery deducted, 2026-10', amount: '1500.0000' },
+              { side: 'CREDIT', accountCode: '2000', accountName: 'Salary payable', costCentre: '', componentCode: '', narration: 'Net salary payable, 2026-10', amount: '38500.0000' },
+            ],
+            totals: { debit: '40000.0000', credit: '40000.0000', balanced: true },
+          },
+        ],
+        'POST /v1/reports': [202, { id: EXEC_4, state: 'QUEUED', format: 'CSV' }],
+        [`GET /v1/reports/${EXEC_4}`]: [200, { id: EXEC_4, reportCode: 'SALARY_JV', state: 'COMPLETED', rowCount: 3, failureCode: null, format: 'CSV' }],
+      });
+      renderScreen(`/payroll/runs/${RUN}/reports`, [REPORT_READ, REPORT_EXPORT, GL_MAPPING_READ]);
+      const jv = await section('Journal voucher');
+      const totals = await within(jv).findByLabelText('Journal voucher totals');
+      expect(totals.textContent).toContain('GL mapping revision3');
+      expect(totals.textContent).toContain('DebitsINR 40,000.00');
+      expect(totals.textContent).toContain('CreditsINR 40,000.00');
+      expect(totals.textContent).toContain('Yes: debits equal credits');
+      const lines = within(jv).getByRole('table', { name: 'Journal voucher lines' });
+      expect(cells(rowWith(lines, 'Basic, 2026-10'))).toEqual(['5100 Salaries', 'ENG', 'Basic, 2026-10', 'INR 40,000.00', '']);
+      expect(cells(rowWith(lines, 'Recovery deducted, 2026-10'))).toEqual(['2100', '—', 'Recovery deducted, 2026-10', '', 'INR 1,500.00']);
+      expect(cells(rowWith(lines, 'Net salary payable, 2026-10'))).toEqual(['2000 Salary payable', '—', 'Net salary payable, 2026-10', '', 'INR 38,500.00']);
+      // The same lines as a file, through the report catalogue.
+      fireEvent.click(button(within(jv).getByRole('form', { name: 'Export the journal voucher' }), 'Export the journal voucher'));
+      const ready = await within(jv).findByRole('status', { name: 'Export of the journal voucher' });
+      await waitFor(() => expect(ready.textContent).toContain('Ready to download · 3 rows'));
+      expect(bodiesTo('POST', '/v1/reports')).toEqual([{ reportCode: 'SALARY_JV', filters: { runId: RUN }, format: 'CSV' }]);
+      expect(within(jv).getByRole('link', { name: 'GL mapping and salary JV' }).getAttribute('href')).toBe('/payroll/salary-jv');
+    });
+
+    it('FR-038 JV: names the heads the GL mapping leaves out, says an unapproved run has no voucher yet, and refuses one’s own run in plain words', async () => {
+      serve({
+        ...otherReports,
+        [JOURNAL]: [
+          200,
+          {
+            ...voucher,
+            status: 'NOT_CONFIGURED',
+            reason: 'HEADS_NOT_MAPPED',
+            mappingRevision: 2,
+            missing: [
+              { componentCode: 'ER_PF', problem: 'NO_PAYABLE_ACCOUNT' },
+              { componentCode: 'BONUS', problem: 'NO_ACCOUNT' },
+            ],
+            lines: [],
+            totals: null,
+          },
+        ],
+      });
+      renderScreen(`/payroll/runs/${RUN}/reports`, [REPORT_READ, REPORT_EXPORT]);
+      let jv = await section('Journal voucher');
+      await waitFor(() => expect(jv.textContent).toContain('The GL mapping in force does not cover every pay head of the run: ER_PF (no liability account), BONUS (no account).'));
+      // Nothing to export until it is configured.
+      expect(within(jv).queryByRole('form', { name: 'Export the journal voucher' })).toBeNull();
+      cleanup();
+
+      serve({ ...otherReports, [JOURNAL]: refusal(409, 'RUN_NOT_APPROVED', 'A journal voucher is prepared from an approved or processed payroll run only', { state: 'CALCULATED' }) });
+      renderScreen(`/payroll/runs/${RUN}/reports`, [REPORT_READ]);
+      jv = await section('Journal voucher');
+      expect(await within(jv).findByText('A journal voucher is prepared once the run is approved.')).toBeTruthy();
+      expect(within(jv).queryByRole('alert')).toBeNull();
+      cleanup();
+
+      serve({ ...otherReports, [JOURNAL]: refusal(403, 'SELF_INCLUDED', 'Your own pay is in this run; someone else prepares its journal voucher') });
+      renderScreen(`/payroll/runs/${RUN}/reports`, [REPORT_READ]);
+      jv = await section('Journal voucher');
+      expect(await within(jv).findByText('Your own pay is in this run, so someone else prepares its journal voucher.')).toBeTruthy();
+    });
   });
 
   it('is hidden without the report key and links from the run only with it', async () => {
@@ -2824,6 +2932,31 @@ describe('payroll reports', () => {
     renderScreen('/payroll/statutory-outputs', [STATUTORY_READ]);
     const table = await screen.findByRole('table', { name: 'Statutory outputs' });
     expect(cells(rowWith(table, 'PF register'))).toEqual(['PF register', 'PF_REGISTER', 'Working register', 'owner-supplied period template and approved sample for the filing format']);
+  });
+
+  it('FR-039: shows each statutory output in its real state: Form 16 and Form 24Q working data, the EDOC payslip archive, NPS not configured (I-97 item 1)', async () => {
+    const tax = ['the TAN, deductee PANs, challan details and the owner-supplied template for the return'];
+    const certificate = ['Part A from TRACES (the employer TAN, the challans and the certificate number) and the owner-supplied certificate template'];
+    serve({
+      'GET /v1/payroll-outputs/statutory-outputs': [
+        200,
+        {
+          items: [
+            { code: 'FORM_16', sourceLabel: 'Form 16 / Form 130', status: 'AVAILABLE', format: 'WORKING_DATA', reason: 'WORKING_DATA', needs: certificate },
+            { code: 'FORM_24Q', sourceLabel: 'Form 24Q / Form 138', status: 'AVAILABLE', format: 'WORKING_DATA', reason: 'WORKING_DATA', needs: tax },
+            { code: 'NPS_EXPORT', sourceLabel: 'NPS export', status: 'NOT_CONFIGURED', reason: 'RULE_PACK_AND_TEMPLATE_NOT_CONFIGURED', needs: ['activated statutory rule pack (rates and applicability)', 'owner-supplied period template', 'approved sample'] },
+            { code: 'EDOC_EXPORT', sourceLabel: 'EDOC export', status: 'AVAILABLE', format: 'PAYSLIP_ARCHIVE', reason: 'PAYSLIP_ARCHIVE', needs: [] },
+          ],
+        },
+      ],
+    });
+    renderScreen('/payroll/statutory-outputs', [STATUTORY_READ]);
+    const table = await screen.findByRole('table', { name: 'Statutory outputs' });
+    expect(cells(rowWith(table, 'Form 16 / Form 130'))).toEqual(['Form 16 / Form 130', 'FORM_16', 'Working data', certificate[0]]);
+    expect(cells(rowWith(table, 'Form 24Q / Form 138'))).toEqual(['Form 24Q / Form 138', 'FORM_24Q', 'Working data', tax[0]]);
+    expect(cells(rowWith(table, 'EDOC export'))).toEqual(['EDOC export', 'EDOC_EXPORT', 'Payslip archive', '—']);
+    expect(cells(rowWith(table, 'NPS export'))[2]).toBe('Not configured');
+    expect(screen.getByText(/Form 16 Part B \(in the tax declaration review\) and Form 24Q \(the TDS register below\) are working data, not the certificate or the return/)).toBeTruthy();
   });
 
   it('FR-039: the quarter’s TDS register (Form 24Q working data) for a report reader, per employee and month with its source', async () => {

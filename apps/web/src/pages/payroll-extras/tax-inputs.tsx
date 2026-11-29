@@ -1,4 +1,5 @@
-// The tax inputs screen: perquisites (CL-085) and past salary (CL-084 / CL-119).
+// The tax inputs screen: perquisites (CL-085) and past salary (CL-084 / CL-119), with their approval (FR-031, I-93), and tax
+// adjustments (FR-036, I-93).
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { FilterBar, FormField } from '@/components/form-field';
@@ -8,21 +9,40 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { api, formatMonth, localDate } from '../../api';
 import { useSession } from '../../session';
 import { Empty, ErrorNote, Section } from '../../ui';
-import { amount, fiscalYearOf, plain, TAX_IMPORT, TAX_READ } from './shared';
+import { amount, fiscalYearOf, plain, TAX_APPROVE, TAX_IMPORT, TAX_READ } from './shared';
+import { TaxAdjustments } from './tax-adjustments';
+import { TaxInputApprovals } from './tax-input-approvals';
 import { PAST_SALARY_TEMPLATE, PERQUISITES_TEMPLATE, UploadPanel } from './upload';
 
 // ---------------------------------------------------------------------------------------------------------
 // CL-085 perquisites, CL-084 / CL-119 past salary
 // ---------------------------------------------------------------------------------------------------------
+/** A value's approval state, and the approved revision of its key that the tax projection reads (null while none is approved). */
+interface Approval<InTax> {
+  revision: number;
+  approval: string;
+  inTax: (InTax & { revision: number }) | null;
+}
+
 interface TaxInputs {
   tdsProjection: { status: string; reason: string };
   items: {
     employeeId: string;
     employeeCode: string;
     employeeName: string;
-    perquisites: { month: string; perquisiteType: string; value: string; revision: number }[];
-    pastSalary: { source: string; fromMonth: string; toMonth: string; taxableSalary: string; tdsDeducted: string; revision: number }[];
+    perquisites: ({ month: string; perquisiteType: string; value: string } & Approval<{ value: string }>)[];
+    pastSalary: ({ source: string; fromMonth: string; toMonth: string; taxableSalary: string; tdsDeducted: string } & Approval<{ taxableSalary: string; tdsDeducted: string }>)[];
   }[];
+}
+
+/**
+ * How a recorded value stands for tax: approved and in tax; or still awaiting approval (or rejected), with what the tax uses meanwhile:
+ * an earlier approved revision (`inTaxText`), or nothing.
+ */
+function taxStanding<InTax>(v: Approval<InTax>, inTaxText: (inTax: InTax) => string): string {
+  if (v.inTax && v.inTax.revision === v.revision) return 'approved';
+  const meanwhile = v.inTax ? `tax uses ${inTaxText(v.inTax)}` : 'not in tax';
+  return `${plain(v.approval)}; ${meanwhile}`;
 }
 
 export function TaxInputsPage() {
@@ -71,8 +91,17 @@ export function TaxInputsPage() {
                     <TableCell>
                       {i.employeeName} ({i.employeeCode})
                     </TableCell>
-                    <TableCell>{i.perquisites.map((p) => `${formatMonth(p.month)} ${plain(p.perquisiteType)} ${amount(p.value)}`).join('; ') || '—'}</TableCell>
-                    <TableCell>{i.pastSalary.map((s) => `${plain(s.source)} ${formatMonth(s.fromMonth)} to ${formatMonth(s.toMonth)}: salary ${amount(s.taxableSalary)}, TDS ${amount(s.tdsDeducted)}`).join('; ') || '—'}</TableCell>
+                    <TableCell>
+                      {i.perquisites.map((p) => `${formatMonth(p.month)} ${plain(p.perquisiteType)} ${amount(p.value)} (${taxStanding(p, (t) => amount(t.value))})`).join('; ') || '—'}
+                    </TableCell>
+                    <TableCell>
+                      {i.pastSalary
+                        .map(
+                          (s) =>
+                            `${plain(s.source)} ${formatMonth(s.fromMonth)} to ${formatMonth(s.toMonth)}: salary ${amount(s.taxableSalary)}, TDS ${amount(s.tdsDeducted)} (${taxStanding(s, (t) => `salary ${amount(t.taxableSalary)}, TDS ${amount(t.tdsDeducted)}`)})`,
+                        )
+                        .join('; ') || '—'}
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
@@ -80,6 +109,8 @@ export function TaxInputsPage() {
           )}
         </Section>
       )}
+      {can(TAX_APPROVE) && <TaxInputApprovals />}
+      {can(TAX_READ) && <TaxAdjustments year={year} />}
       {can(TAX_IMPORT) && (
         <>
           <UploadPanel template={PERQUISITES_TEMPLATE} title="Upload perquisites" fileLabel="Perquisites file" />

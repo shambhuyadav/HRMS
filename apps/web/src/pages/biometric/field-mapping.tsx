@@ -1,4 +1,6 @@
-// The field mapping screen (FR-087): versioned revisions approved by someone other than their author, and a safe preview.
+// The field mapping screen (FR-087): versioned revisions approved by someone other than their author, and a safe preview. BR-035,
+// decided under owner delegation, 6 Nov 2026 (docs/03 I-96 item 3): a revision is approved, and its profile activated, only after
+// the latest preview of that revision passed, so each card says where its preview stands.
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, useState } from 'react';
 import { FormField, FormGrid } from '@/components/form-field';
@@ -182,12 +184,17 @@ function NewRevision({ profileId, onChanged }: { profileId: string; onChanged: (
   );
 }
 
-function Preview({ revision }: { revision: MappingRevision }) {
+function Preview({ revision, onPreviewed }: { revision: MappingRevision; onPreviewed: () => void }) {
   const [text, setText] = useState('');
   const [invalid, setInvalid] = useState(false);
   const run = useMutation({
     mutationFn: (records: unknown[]) =>
-      api<{ results: ({ ok: true; value: { employeeKey: string; direction: string; instant: { value: string } } } | { ok: false; code: string })[] }>(`/v1/biometric/mappings/${revision.id}/preview`, { body: { records } }),
+      api<{ passed: boolean; results: ({ ok: true; value: { employeeKey: string; direction: string; instant: { value: string } } } | { ok: false; code: string })[] }>(
+        `/v1/biometric/mappings/${revision.id}/preview`,
+        { body: { records } },
+      ),
+    // The revision's preview state changes with every preview.
+    onSuccess: onPreviewed,
   });
   return (
     <form
@@ -213,8 +220,9 @@ function Preview({ revision }: { revision: MappingRevision }) {
       <Button type="submit" variant="outline" disabled={run.isPending}>
         Run preview
       </Button>
-      <Hint>Use synthetic samples. A preview applies nothing.</Hint>
+      <Hint>Use synthetic samples. A preview applies nothing. It passes when every sample maps.</Hint>
       <Refusal error={run.error} />
+      {run.data && <Notice notice={run.data.passed ? { text: 'Preview passed: every sample mapped.', ok: true } : { text: 'Preview failed: not every sample mapped, or there was none.', ok: false }} />}
       {run.data && (
         <ol aria-label="Preview results">
           {run.data.results.map((r, i) => (
@@ -257,6 +265,11 @@ function RevisionCard({ revision, onChanged }: { revision: MappingRevision; onCh
           ))}
         </TableBody>
       </Table>
+      <Hint>
+        {revision.previewPassed
+          ? 'Latest preview passed.'
+          : `No passing latest preview: ${revision.approved ? 'the profile cannot be activated with this revision' : 'this revision cannot be approved'} until a preview of it passes.`}
+      </Hint>
       {!revision.approved && !revision.ownRevision && (
         <Button type="button" disabled={approve.isPending} onClick={() => approve.mutate()}>
           Approve revision {revision.revision}
@@ -267,7 +280,7 @@ function RevisionCard({ revision, onChanged }: { revision: MappingRevision; onCh
         Preview revision {revision.revision}
       </Button>
       <Refusal error={approve.error} />
-      {previewing && <Preview revision={revision} />}
+      {previewing && <Preview revision={revision} onPreviewed={onChanged} />}
     </Section>
   );
 }

@@ -1042,6 +1042,60 @@ describe('expense decisions', () => {
     expect(earlier.textContent).not.toContain('Revision 2');
   });
 
+  it('FR-072, FR-074: an earlier revision\'s lines, decided amounts and receipts are read when asked for, and a released receipt opens', async () => {
+    session.permissions = ['expense.read.operational', 'expense.view_receipt.receipt'];
+    // jsdom has no object URLs: a downloaded file is "saved" through a click on a link to one.
+    const original = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+    URL.createObjectURL = vi.fn(() => 'blob:synthetic');
+    URL.revokeObjectURL = vi.fn();
+    const spy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      const earlierLines = [
+        { ...CLAIM.lines[0]!, id: 'ln-old-1', merchant: 'Synthetic Hotel', claimedAmount: '300.0000', approvedAmount: '250.0000', receiptScanState: 'CLEAN' },
+        { ...CLAIM.lines[0]!, id: 'ln-old-2', sequence: 2, claimedAmount: '200.0000', approvedAmount: null, exceptionFlags: ['LATE_SUBMISSION'], receiptScanState: 'QUARANTINED' },
+      ];
+      const calls = mockApi({
+        'GET /v1/expense/tasks': { items: [EXPENSE_TASK] },
+        'GET /v1/expense/claims/cl-9': {
+          ...CLAIM,
+          purpose: 'Synthetic visit, corrected',
+          lines: [{ ...CLAIM.lines[0]!, receiptScanState: 'CLEAN' }],
+          revisions: [
+            { revision: 1, purpose: 'Synthetic visit, as first reviewed', claimedTotal: '500.00' },
+            { revision: 2, purpose: 'Synthetic visit, corrected', claimedTotal: '450.00' },
+          ],
+        },
+        'GET /v1/expense/claims/cl-9/revisions': { claimId: 'cl-9', currency: 'INR', currentRevision: 2, items: [{ revision: 1, purpose: 'Synthetic visit, as first reviewed', claimedTotal: '500.00', lines: earlierLines }] },
+        'GET /v1/expense/lines/ln-old-1/receipt': 'file',
+      });
+      renderPage(<TasksPage />);
+      await screen.findByText('Synthetic visit, corrected');
+      const section = queue(/Expense claims/);
+      // Nothing about the earlier lines is read until the reviewer asks for them.
+      expect(calls.some((c) => c.url === '/v1/expense/claims/cl-9/revisions')).toBe(false);
+      fireEvent.click(within(section).getByRole('button', { name: 'Show earlier lines and receipts' }));
+      const table = await within(section).findByRole('table', { name: 'Lines of revision 1' });
+      const [released, quarantined] = within(table).getAllByRole('row').slice(1);
+      expect(released!.textContent).toContain('Synthetic Hotel');
+      expect(released!.textContent).toContain('INR 250.00');
+      expect(quarantined!.textContent).toContain('not decided');
+      expect(quarantined!.textContent).toContain('late submission');
+      expect(quarantined!.textContent).toContain('quarantined by the malware scan');
+      expect(within(quarantined!).queryByRole('button', { name: 'View' })).toBeNull();
+      fireEvent.click(within(released!).getByRole('button', { name: 'View' }));
+      await waitFor(() => expect(calls.some((c) => c.url === '/v1/expense/lines/ln-old-1/receipt')).toBe(true));
+      // The lines being decided stay the current revision's.
+      const decided = within(section).getAllByRole('table').find((t) => t.getAttribute('aria-label') === null)!;
+      expect(within(decided).getAllByRole('row')).toHaveLength(2);
+      fireEvent.click(within(section).getByRole('button', { name: 'Hide earlier lines' }));
+      expect(within(section).queryByRole('table', { name: 'Lines of revision 1' })).toBeNull();
+    } finally {
+      URL.createObjectURL = original.create;
+      URL.revokeObjectURL = original.revoke;
+      spy.mockRestore();
+    }
+  });
+
   it('Return and Reject need a non-blank reason, which is sent trimmed; the buttons wait for the answer', async () => {
     session.permissions = ['expense.read.operational'];
     const answer = deferred([200, { claimId: 'cl-9', state: 'RETURNED' }]);

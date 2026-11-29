@@ -227,7 +227,7 @@ describe.runIf(isModuleActive('payroll-outputs'))('issued payslips, reports and 
     expect(ess.tabs.find((t) => t.id === 'TN07')?.status).toBe('UNAVAILABLE');
   });
 
-  it('reports within row scope; disbursement reconciles; JV and statutory outputs are NOT_CONFIGURED (FR-038, FR-039)', async () => {
+  it('reports within row scope; disbursement reconciles; the JV is the salary JV, NOT_CONFIGURED without a GL mapping; statutory outputs need their pack (FR-038, FR-039)', async () => {
     const d1 = await department('PS_REP1');
     const f1 = await paid(d1, '40000');
     const f2 = await paid(d1, '15000.25');
@@ -245,14 +245,20 @@ describe.runIf(isModuleActive('payroll-outputs'))('issued payslips, reports and 
     const disb = await ok<{ totals: { payable: string; ready: string; reconciles: boolean }; paymentStatusSource: string }>(await h.call(reader, 'GET', `/v1/payroll-outputs/runs/${runId}/disbursement`));
     expect(disb).toMatchObject({ totals: { payable: '55000.2500', ready: '55000.2500', reconciles: true }, paymentStatusSource: 'RECORDED_OUTCOME_EVIDENCE_ONLY' });
     expect((await h.call(reader, 'GET', `/v1/payroll-outputs/runs/${runId}/comparison`)).statusCode).toBe(200);
-    expect((await h.call(reader, 'GET', `/v1/payroll-outputs/runs/${runId}/journal`)).json()).toMatchObject({ error: 'NOT_CONFIGURED' });
+    // FR-038 JV (I-97 item 1): the run's journal route answers the salary JV itself, the same as the GL mapping and salary JV screen reads.
+    const journal = await h.call(reader, 'GET', `/v1/payroll-outputs/runs/${runId}/journal`);
+    expect(journal.statusCode, journal.body).toBe(200);
+    expect(journal.json()).toMatchObject({ runId, runState: 'PROCESSED_LOCKED', periodCode: '2026-02', status: 'NOT_CONFIGURED', reason: 'NO_GL_MAPPING', lines: [], totals: null });
+    expect(journal.json()).toEqual((await h.call(reader, 'GET', `/v1/payroll-extras/runs/${runId}/salary-jv`)).json());
+    expect((await h.call(hr, 'GET', `/v1/payroll-outputs/runs/${runId}/journal`)).statusCode).toBe(403);
     // Without the report grant nothing is read.
     expect((await h.call(hr, 'GET', `/v1/payroll-outputs/runs/${runId}/register`)).statusCode).toBe(403);
     expect((await h.call(people[f1]!, 'GET', `/v1/payroll-outputs/runs/${runId}/register`)).statusCode).toBe(403);
-    // FR-039: every statutory output is NOT_CONFIGURED with its preserved source label.
+    // FR-039: with no statutory pack active every output that needs one is NOT_CONFIGURED, with its preserved source label; the EDOC
+    // export of issued payslips needs none (I-97 item 1).
     const treasury = await h.actor(A, 'PAYROLL_OPERATOR');
     const list = await ok<{ items: { code: string; sourceLabel: string; status: string }[] }>(await h.call(treasury, 'GET', '/v1/payroll-outputs/statutory-outputs'));
-    expect(list.items.every((i) => i.status === 'NOT_CONFIGURED')).toBe(true);
+    expect(list.items.filter((i) => i.status !== 'NOT_CONFIGURED').map((i) => [i.code, i.status])).toEqual([['EDOC_EXPORT', 'AVAILABLE']]);
     expect(list.items.map((i) => i.sourceLabel)).toEqual(expect.arrayContaining(['Form 16 / Form 130', 'Form 24Q / Form 138', 'PF register', 'ESIC register']));
     expect((await h.call(treasury, 'GET', '/v1/payroll-outputs/statutory-outputs/PF_REGISTER')).json()).toMatchObject({ error: 'NOT_CONFIGURED' });
     expect((await h.call(treasury, 'GET', '/v1/payroll-outputs/statutory-outputs/NO_SUCH_FORM')).statusCode).toBe(404);

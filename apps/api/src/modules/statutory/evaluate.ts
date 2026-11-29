@@ -30,6 +30,7 @@
 import type { Queryable } from '../../db/queryable.js';
 import type { RunContext } from '../payroll/calculate.js';
 import { fromUnits, negate, toUnits } from '../lifecycle/settlement-formulas.js';
+import { approvedTaxInputs, type PastSalary } from '../payroll-extras/approved-inputs.js';
 import { acceptedTaxFacts } from '../tax-declarations/service.js';
 import {
   dec,
@@ -371,6 +372,82 @@ function npsCapped(parameters: IncomeTaxParameters, regime: Regime, deductions: 
 const previousWorkings = (previous: { salary: bigint; tds: bigint }) =>
   previous.salary > 0n || previous.tds > 0n ? { previousEmployerSalary: taxText(previous.salary), previousEmployerTds: taxText(previous.tds) } : {};
 
+/** I-93: how a figure says an approved earlier-employer past salary replaced the declaration's Form 12B figures. */
+export const PREVIOUS_FROM_TAX_INPUT = 'PAST_SALARY_UPLOAD';
+
+/**
+ * I-93 (decided under owner delegation, 6 Nov 2026; FR-031, FR-036): the APPROVED tax inputs of the year (payroll-extras/approved-inputs.ts)
+ * as the tax arithmetic takes them. The one reading the TDS projection, a final settlement's TDS (both through taxFactsOfYear) and Form 16
+ * Part B (tax-declarations/form16.ts) share, so the three always agree. Salary paid here before go-live is this employer's salary of the
+ * year and the tax deducted on it is tax already deducted; perquisites are salary of the year; an approved earlier-employer past salary
+ * replaces the declaration's Form 12B figures (earlierEmployment); approved tax adjustments are added to the year's tax (taxDueOf).
+ * None of them changes the HRA exemption or the employer NPS cap: an upload carries no Basic, DA or house rent allowance.
+ */
+export async function approvedYearFacts(db: Queryable, companyId: string, employeeId: string, fiscalYear: string) {
+  const inputs = await approvedTaxInputs(db, companyId, employeeId, fiscalYear);
+  const pastSalary = (p: PastSalary | null) => (p ? { salary: dec(p.taxableSalary), tds: dec(p.tdsDeducted) } : null);
+  const beforeGoLive = pastSalary(inputs.beforeGoLive);
+  const perquisites = dec(inputs.perquisites);
+  return {
+    /** Salary paid here before this payroll went live, and the tax deducted on it; null while none is approved. */
+    beforeGoLive,
+    perquisites,
+    /** An earlier employer's salary and tax this year; null while none is approved (the declaration's Form 12B figures then count). */
+    previousEmployer: pastSalary(inputs.previousEmployer),
+    /** The year's approved tax adjustments, with their signs. */
+    adjustment: dec(inputs.taxAdjustment),
+    /** This employer's salary of the year outside its payroll here: before go-live, and perquisites. */
+    salaryOutsidePayroll: (beforeGoLive?.salary ?? 0n) + perquisites,
+    /** This employer's tax of the year deducted outside its payroll here: before go-live. */
+    tdsOutsidePayroll: beforeGoLive?.tds ?? 0n,
+  };
+}
+export type ApprovedYearFacts = Awaited<ReturnType<typeof approvedYearFacts>>;
+
+/** I-93: the earlier employment the year counts: an approved upload in place of the declaration's Form 12B figures, never both. */
+export const earlierEmployment = (approved: ApprovedYearFacts, declared: { salary: bigint; tds: bigint }) => approved.previousEmployer ?? declared;
+
+/**
+ * The year's facts TDS is valued from besides this payroll: the accepted declaration (regimeAndDeductions) and the approved tax inputs
+ * (approvedYearFacts), with the earlier employment the year counts.
+ */
+async function taxFactsOfYear(db: Queryable, companyId: string, employeeId: string, fiscalYear: string, parameters: IncomeTaxParameters) {
+  const declared = regimeAndDeductions(await acceptedTaxFacts(db, companyId, employeeId, fiscalYear), parameters);
+  const approved = await approvedYearFacts(db, companyId, employeeId, fiscalYear);
+  const previous = earlierEmployment(approved, declared.previous);
+  return {
+    ...declared,
+    ...approved,
+    previous,
+    /** The year's salary outside this payroll: an earlier employment, salary here before go-live, and perquisites. */
+    otherSalary: previous.salary + approved.salaryOutsidePayroll,
+    /** The year's tax deducted outside this payroll: by an earlier employer, and here before go-live. */
+    otherTds: previous.tds + approved.tdsOutsidePayroll,
+  };
+}
+
+/** I-93: the year's tax with its approved adjustments, never below zero (an adjustment never turns tax into a refund). */
+export function taxDueOf(annualTax: string, f: ApprovedYearFacts): string {
+  const due = dec(annualTax) + f.adjustment;
+  return taxText(due > 0n ? due : 0n);
+}
+
+/** The workings of an adjustment (only when one is approved): the tax due the TDS recovers, beside the pack's annualTax. */
+const adjustedWorkings = (f: ApprovedYearFacts, taxDue: string) => (f.adjustment !== 0n ? { annualTaxDue: taxDue } : {});
+
+/** The keys of the I-93 tax inputs in a TDS valuation's workings; each is recorded only when it applies (statutoryChanged compares them). */
+const TAX_INPUT_WORKINGS = ['salaryBeforeGoLive', 'tdsBeforeGoLive', 'perquisitesYear', 'previousEmploymentSource', 'taxAdjustment'] as const;
+type TaxInputWorkings = Partial<Record<(typeof TAX_INPUT_WORKINGS)[number], string>>;
+
+function taxInputWorkings(f: ApprovedYearFacts): TaxInputWorkings {
+  return {
+    ...(f.beforeGoLive ? { salaryBeforeGoLive: taxText(f.beforeGoLive.salary), tdsBeforeGoLive: taxText(f.beforeGoLive.tds) } : {}),
+    ...(f.perquisites > 0n ? { perquisitesYear: taxText(f.perquisites) } : {}),
+    ...(f.previousEmployer ? { previousEmploymentSource: PREVIOUS_FROM_TAX_INPUT } : {}),
+    ...(f.adjustment !== 0n ? { taxAdjustment: taxText(f.adjustment) } : {}),
+  };
+}
+
 /**
  * The HRA exemption of the year under the regime (income-tax.ts hraExemption), from the allowance received and the salary for HRA of the
  * year and the rent of the accepted declaration; null without rent declared or where the regime has no such exemption.
@@ -418,7 +495,9 @@ const hraWorkings = (hraReceived: bigint, salary: bigint, hra: ReturnType<typeof
  * one (to March, or to the month of an approved last working date). Taxable earnings are EARNING heads whose tax treatment is not
  * NON_TAXABLE. The regime and deductions are the employee's ACCEPTED declaration of the year (regimeAndDeductions); without one, the
  * pack's default regime and no deductions. The month's TDS is the year's tax less the TDS already deducted on TDS heads this year, spread
- * over the months left including this one (income-tax.ts).
+ * over the months left including this one (income-tax.ts). I-93: the year's salary and tax deducted outside this payroll count too,
+ * approved values only (taxFactsOfYear: an earlier employment, salary here before go-live, perquisites), so the year reconciles; and
+ * the year's tax carries its approved tax adjustments (taxDueOf), shown in the workings as annualTaxDue beside the pack's annualTax.
  */
 async function tdsValuations(
   tx: Queryable,
@@ -467,14 +546,16 @@ async function tdsValuations(
     const monthsAfter = Math.max(0, monthIndex(lastDay) - monthIndex(run.service_end));
     const year = (done: string, set: ReadonlySet<string>) => dec(done) + thisMonthOf(set) + rateOf(set) * BigInt(monthsAfter);
     const annualGross = year(earlier.taxable, taxable);
-    const { regime, regimeSource, deductions, rent, previous } = regimeAndDeductions(await acceptedTaxFacts(tx, run.company_id, e.employeeId, fiscalYear), e.parameters);
+    const facts = await taxFactsOfYear(tx, run.company_id, e.employeeId, fiscalYear, e.parameters);
+    const { regime, regimeSource, deductions, rent, previous } = facts;
     const hraReceived = year(earlier.hra, hraHeads);
     const salaryForHra = year(earlier.salary, salaryHeads);
     const hra = hraFor(e.parameters, regime, rent, hraReceived, salaryForHra);
     const nps = npsCapped(e.parameters, regime, deductions, salaryForHra);
-    const income = taxableIncome(e.parameters, regime, taxText(annualGross + previous.salary - dec(hra?.exemption ?? '0')), nps.deductions);
+    const income = taxableIncome(e.parameters, regime, taxText(annualGross + facts.otherSalary - dec(hra?.exemption ?? '0')), nps.deductions);
     const tax = incomeTax(e.parameters, regime, income.taxable);
-    const amount = monthlyTds(tax.total, taxText(dec(earlier.tds) + previous.tds), monthsAfter + 1);
+    const taxDue = taxDueOf(tax.total, facts);
+    const amount = monthlyTds(taxDue, taxText(dec(earlier.tds) + facts.otherTds), monthsAfter + 1);
     const workings = {
       fiscalYear,
       regime,
@@ -485,12 +566,14 @@ async function tdsValuations(
       monthsProjected: monthsAfter,
       projectedAnnualSalary: taxText(annualGross),
       ...previousWorkings(previous),
+      ...taxInputWorkings(facts),
       ...hraWorkings(hraReceived, salaryForHra, hra),
       ...nps.workings,
       standardDeduction: income.standardDeduction,
       deductionsAllowed: income.deductionsAllowed,
       taxableIncome: income.taxable,
       annualTax: tax.total,
+      ...adjustedWorkings(facts, taxDue),
       tdsEarlier: taxText(dec(earlier.tds)),
       monthsLeft: monthsAfter + 1,
     };
@@ -678,6 +761,7 @@ const codesOf = (family: HeadOutput['family']) =>
  *  ptStates        the professional tax state of the record's work location on its last day (location_pt_state), as the pack it names;
  *  lwfStates       likewise for the labour welfare fund pack (LWF_<state>);
  *  taxDeclarations for TDS, the regime and the deductions allowed from the accepted declaration and proofs (an acceptance since).
+ *  taxInputs       for TDS (I-93), the approved past salary, perquisites and tax adjustments of the year (an approval since).
  * Values, not timestamps, so an unrelated change blocks nothing. Reads only.
  */
 export async function statutoryChanged(tx: Queryable, companyId: string, runId: string) {
@@ -718,16 +802,17 @@ export async function statutoryChanged(tx: Queryable, companyId: string, runId: 
     )
   ).rows;
   const declarations = new Set<string>();
+  const taxInputs = new Set<string>();
   for (const t of tds) {
     const checked = packParameters(t.pack_code, t.parameters);
     if (!checked.ok) continue; // never valued (RULE_PACK_INVALID)
     const parameters = checked.parameters as IncomeTaxParameters;
-    const now = regimeAndDeductions(await acceptedTaxFacts(tx, companyId, t.employee_id, String(t.workings.fiscalYear)), parameters);
+    const now = await taxFactsOfYear(tx, companyId, t.employee_id, String(t.workings.fiscalYear), parameters);
     // The HRA exemption from the rent accepted now, on the year's allowance and salary the valuation projected.
     const hra = hraFor(parameters, now.regime, now.rent, dec(String(t.workings.hraReceivedYear ?? '0')), dec(String(t.workings.salaryForHraYear ?? '0')));
     const exemption = hra?.exemption ?? '0.00';
     const capped = npsCapped(parameters, now.regime, now.deductions, dec(String(t.workings.salaryForHraYear ?? '0'))).deductions;
-    const allowed = taxableIncome(parameters, now.regime, taxText(dec(String(t.workings.projectedAnnualSalary)) + now.previous.salary - dec(exemption)), capped).deductionsAllowed;
+    const allowed = taxableIncome(parameters, now.regime, taxText(dec(String(t.workings.projectedAnnualSalary)) + now.otherSalary - dec(exemption)), capped).deductionsAllowed;
     // An earlier employment (Form 12B) declared, proved or changed since: its salary or its tax differs from what the valuation used.
     const previousNow = previousWorkings(now.previous);
     const previousChanged =
@@ -741,8 +826,12 @@ export async function statutoryChanged(tx: Queryable, companyId: string, runId: 
     ) {
       declarations.add(t.record_id);
     }
+    // I-93: a tax input approved since (or a later revision of one) is not what the valuation recorded.
+    const inputsNow = taxInputWorkings(now);
+    const recorded = t.workings as TaxInputWorkings;
+    if (TAX_INPUT_WORKINGS.some((key) => (inputsNow[key] ?? null) !== (recorded[key] ?? null))) taxInputs.add(t.record_id);
   }
-  return { packs: counts.packs, pfOptions: counts.pf_options, ptStates: counts.pt_states, lwfStates: counts.lwf_states, taxDeclarations: declarations.size };
+  return { packs: counts.packs, pfOptions: counts.pf_options, ptStates: counts.pt_states, lwfStates: counts.lwf_states, taxDeclarations: declarations.size, taxInputs: taxInputs.size };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -754,7 +843,8 @@ export async function statutoryChanged(tx: Queryable, companyId: string, runId: 
  * earnings the settlement pays (positive amounts on EARNING components whose head in effect is not NON_TAXABLE; a component without a
  * head is taxable). Recoveries (notice, loans) do not reduce it. Regime and deductions as payroll (regimeAndDeductions). The TDS is the
  * year's tax less the TDS already deducted on TDS heads this year, rounded to the unit; never negative (an over-deduction is claimed in
- * the employee's return, not refunded by the settlement).
+ * the employee's return, not refunded by the settlement). I-93: the approved salary and tax deducted outside this payroll count as in
+ * payroll (taxFactsOfYear); the approval gate's re-evaluation (statutoryLineBlockers) sees one approved since the calculation.
  */
 async function settlementTds(
   db: Queryable,
@@ -784,14 +874,16 @@ async function settlementTds(
   const settlementTaxable = paid((c) => c !== 'NON_TAXABLE');
   const earlier = await processedYear(db, input.companyId, input.employeeId, yearStart, nextYearStart);
   const annual = dec(earlier.taxable) + settlementTaxable;
-  const { regime, regimeSource, deductions, rent, previous } = regimeAndDeductions(await acceptedTaxFacts(db, input.companyId, input.employeeId, fiscalYear), parameters);
+  const facts = await taxFactsOfYear(db, input.companyId, input.employeeId, fiscalYear, parameters);
+  const { regime, regimeSource, deductions, rent, previous } = facts;
   const hraReceived = dec(earlier.hra) + paid((c) => c === 'HRA_RULE_2A');
   const salaryForHra = dec(earlier.salary) + paid((c) => c === 'SALARY_FOR_HRA');
   const hra = hraFor(parameters, regime, rent, hraReceived, salaryForHra);
   const nps = npsCapped(parameters, regime, deductions, salaryForHra);
-  const income = taxableIncome(parameters, regime, taxText(annual + previous.salary - dec(hra?.exemption ?? '0')), nps.deductions);
+  const income = taxableIncome(parameters, regime, taxText(annual + facts.otherSalary - dec(hra?.exemption ?? '0')), nps.deductions);
   const tax = incomeTax(parameters, regime, income.taxable);
-  const amount = fromUnits(toUnits(monthlyTds(tax.total, taxText(dec(earlier.tds) + previous.tds), 1)));
+  const taxDue = taxDueOf(tax.total, facts);
+  const amount = fromUnits(toUnits(monthlyTds(taxDue, taxText(dec(earlier.tds) + facts.otherTds), 1)));
   const workings = {
     fiscalYear,
     regime,
@@ -800,12 +892,14 @@ async function settlementTds(
     settlementTaxableSalary: taxText(settlementTaxable),
     annualSalary: taxText(annual),
     ...previousWorkings(previous),
+    ...taxInputWorkings(facts),
     ...hraWorkings(hraReceived, salaryForHra, hra),
     ...nps.workings,
     standardDeduction: income.standardDeduction,
     deductionsAllowed: income.deductionsAllowed,
     taxableIncome: income.taxable,
     annualTax: tax.total,
+    ...adjustedWorkings(facts, taxDue),
     tdsEarlier: taxText(dec(earlier.tds)),
   };
   return toUnits(amount) > 0n ? { status: 'VALUED', amount, workings } : { status: 'NOT_APPLICABLE', reason: 'NO_TAX_DUE', workings };

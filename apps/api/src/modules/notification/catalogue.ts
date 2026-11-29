@@ -165,6 +165,33 @@ export const EVENT_NOTICE_CATALOGUE: readonly {
 ];
 
 /**
+ * When a reminder occurs (FR-085 "configurable ... reminder timing"; FR-082; BR-031 "Reminders follow configured lead time"; docs/03
+ * I-98, decided under owner delegation, 6 Nov 2026). Each value is set on one rule only, the in-app rule named after its event, and the
+ * other rules of that event (other recipients, email) deliver the occurrences it schedules:
+ *   waitBusinessDays   APPROVAL_REMINDER, APPROVAL_ESCALATION: once a pending decision has waited this many business days.
+ *   leadDays           CONFIRMATION_DUE: these days before the current due date (0 is the due date itself), largest first.
+ *   overdueEveryDays   CONFIRMATION_OVERDUE: every this many days after the due date.
+ */
+export interface ReminderTiming {
+  waitBusinessDays?: number;
+  leadDays?: readonly number[];
+  overdueEveryDays?: number;
+}
+
+/**
+ * The starting timing written on revision 1 of each timed rule, from DF03 ("Reminders after 2 business days; escalation to the explicit
+ * fallback list after 5 business days") and DF11 ("Notify eligible reviewers 30/7/1 days before due, on due date and weekly overdue").
+ * Migration 0320 gave existing companies the same values. HR changes them by a dated rule revision (rules.ts); the reminder job reads
+ * only the revision in force (reminders.ts), never these values.
+ */
+export const REMINDER_TIMING_START: Readonly<Record<string, ReminderTiming>> = {
+  APPROVAL_REMINDER: { waitBusinessDays: 2 },
+  APPROVAL_ESCALATION: { waitBusinessDays: 5 },
+  CONFIRMATION_DUE: { leadDays: [30, 7, 1, 0] },
+  CONFIRMATION_OVERDUE: { overdueEveryDays: 7 },
+};
+
+/**
  * Topics the outbox consumes with no notice on purpose, each with its reason (FR-061: an event that stays dropped says
  * why). DF12 and H7 name no notice for them, and FR-061 leaves recipients to the owner, so inventing one would be policy.
  * The topic guard in events-mapping.api.test.ts fails on any enqueued topic that has neither a describer nor an entry here.
