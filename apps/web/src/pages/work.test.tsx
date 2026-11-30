@@ -581,6 +581,26 @@ describe('decision queues say what is decided (web-5)', () => {
     expect(within(row).getByText('was Synthetic Person when requested')).toBeTruthy();
   });
 
+  it('FR-059: a work phone extension request shows the requested extension beside the current one, and a request to clear it says so', async () => {
+    session.permissions = ['employee.update.operational'];
+    const values = { displayName: 'Synthetic Person', workEmail: 'syn.person@example.test', workPhoneExtension: '40217' };
+    const asking = (taskId: string, workPhoneExtension: string | null) => {
+      const task = structuredClone(PROFILE_TASKS.items[0]!);
+      task.taskId = taskId;
+      task.transactionId = `tx-${taskId}`;
+      return { ...task, request: { ...task.request, id: `pc-${taskId}`, requested: { workPhoneExtension }, currentValues: values, recordNow: values } };
+    };
+    mockApi({ 'GET /v1/profile-changes/tasks/mine': { items: [asking('t-x1', '51234'), asking('t-x2', null)] } });
+    renderPage(<TasksPage />);
+    await screen.findByRole('heading', { name: /Profile changes \(2\)/ });
+    const rows = within(queue(/Profile changes/)).getAllByText('Work phone extension').map((label) => label.closest('tr')!);
+    expect(rows).toHaveLength(2);
+    expect([...rows[0]!.querySelectorAll('td')].map((cell) => cell.textContent)).toEqual(['Work phone extension', '40217', '51234']);
+    expect([...rows[1]!.querySelectorAll('td')].map((cell) => cell.textContent)).toEqual(['Work phone extension', '40217', 'None (remove it)']);
+    // Only the requested field is compared.
+    expect(within(queue(/Profile changes/)).queryByText('Display name')).toBeNull();
+  });
+
   it('attendance corrections show the day and statuses, the private reason only when returned, and need a reason to reject', async () => {
     session.permissions = ['attendance.approve_correction.operational'];
     const calls = mockApi({

@@ -43,7 +43,7 @@ describe('a database just migrated', () => {
     const { scanned } = await preGoLiveCheck(db);
     expect(scanned.foreignKeys).toBeGreaterThan(1000);
     expect(scanned.transactionKinds).toBe((await db.query('select 1 from transaction_kind')).rowCount);
-    expect(scanned.guards).toBe(8);
+    expect(scanned.guards).toBe(9);
     expect(scanned.creatorTables).toBeGreaterThan(200);
   });
 
@@ -218,9 +218,10 @@ describe('a database upgraded with one bad row of each kind', () => {
     expect(proved.length).toBeGreaterThan(0);
   });
 
-  it('finds what a guard on new rows never read (0140, 0143, 0151, 0172, 0173)', () => {
+  it('finds what a guard on new rows never read (0140, 0143, 0151, 0172, 0173, 0345)', () => {
     reported('GUARD_BROKEN', 'payroll_run', 'payroll_run_lineage_guard', [planted.bad.lineage]);
     reported('GUARD_BROKEN', 'confirmation_action', 'confirmation_action_provenance', [planted.bad.confirmationAction]);
+    reported('GUARD_BROKEN', 'confirmation_action', 'confirmation_action_not_before_joining', [planted.bad.confirmedBeforeJoining]);
     reported('GUARD_BROKEN', 'increment_history', 'increment_history_provenance', [planted.bad.historyDecision, planted.bad.historyBasis]);
     reported('GUARD_BROKEN', 'expense_receipt', 'expense_receipt_owner', [planted.bad.receipt]);
     reported('GUARD_BROKEN', 'notification_event', 'notification_event_subject', [planted.bad.subject]);

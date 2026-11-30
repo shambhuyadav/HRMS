@@ -199,7 +199,7 @@ async function describe(tx: Queryable, o: OutboxRow): Promise<EventSpec | null> 
         )
       ).rows[0];
       if (!pc) return null;
-      const labels: Record<string, string> = { displayName: 'display name', workEmail: 'work email' };
+      const labels: Record<string, string> = { displayName: 'display name', workEmail: 'work email', workPhoneExtension: 'work phone extension' };
       return {
         eventType: o.topic === 'profile_change.submitted' ? 'PROFILE_CHANGE_SUBMITTED' : 'PROFILE_CHANGE_DECIDED',
         subjectEmployeeId: pc.employee_id,

@@ -13,10 +13,22 @@ over. It holds no passwords, keys or private links; those stay where this file s
 - An HR management system built to the BRD **v8.2** (8 Oct 2026), the only requirements source:
   `docs/source/HRMS_AI_Developer_Master_Prompt_v8.2.md` (SHA-256 starts `ac183bea8a3bac93`). The owner calls it "BRD Version 3" or
   "(3).md"; the "(3)" is only a download number. Never use the older 6.1 / 7.0 / 7.1 copies.
-- **Live:** https://hrstop.duckdns.org, running **release 23** = commit `175c948` ("my 17th commit"), installed 23 Nov 2026.
-  GitHub `main` (github.com/shambhuyadav/HRMS) is the same commit. Rollback copy on the server: release 22 (`64fec6d`).
-- **Health on 26 Nov 2026:** all services active, `/ready` 200, nightly backups fine (about 5.7 MB a night), no failed services,
-  no API error lines since 23 Nov.
+- **Live:** https://hrstop.duckdns.org, running **release 24** = commit `e205fe7` ("my 20th commit"), installed 30 Nov 2026
+  (15:30 IST). GitHub `main` (github.com/shambhuyadav/HRMS) is the same commit. Rollback copy on the server: release 23
+  (`175c948`), but release 24 added migrations, so going back means restoring the database backup taken just before it
+  (`/var/backups/hrms/*-20261130T095404Z*`).
+- **Release 24** fixed the 26 code gaps of the 28 Nov BRD test report (decisions I-90, I-93 to I-98 in `docs/03`; migrations
+  0320–0345). Report: `docs/test-reports/HRMS_Test_Report_2026-11-30.xlsx`.
+- **Built after release 24, not deployed yet (30 Nov 2026):**
+  - the employee's own profile change request now covers the work phone extension (I-100, migration 0350; it replaces the other
+    session's draft 0246);
+  - payroll hold escalations count business days on the employee's location calendar, so holidays are skipped (I-99);
+  - the pre-go-live check reports confirmations dated before joining (the 0345 rule);
+  - register row I-92 (the dashboard figures of 0245) was reconstructed.
+
+  Targeted tests pass. The full suites run before the next deploy.
+- **Health on 30 Nov 2026 after release 24:** all services active, `/ready` 200, no API or worker error lines, live web files identical
+  to the build, `verify-sign-in.mjs` 10 of 10.
 - **Not production-ready yet.** It runs fine, but the go-live items in section 7 are still open.
 
 ### What's in the code
@@ -26,7 +38,7 @@ over. It holds no passwords, keys or private links; those stay where this file s
 | API (Node.js 22, TypeScript, Fastify) | `apps/api/src` | `main.ts` = production start, `server.ts` = development. One folder per HR area in `modules/` (payroll, leave, attendance, hiring, appraisal, expense, …); `routes.ts` in each = its endpoints |
 | Worker (scheduler, upload scans) | `apps/api/src/worker*` | `hrms-worker.service` on the server |
 | Web app (React 18, Vite, Tailwind 4, shadcn/ui) | `apps/web/src` | `pages/` = screens, `api.ts` = calls to the API. Red HRMS brand kept |
-| Database (PostgreSQL 16) | `db/migrations` | 177 migration files (numbered up to 0311; 2 are `.draft.sql`, not applied), applied in order, checksummed once applied (never edit an applied one) |
+| Database (PostgreSQL 16) | `db/migrations` | 187 migration files (numbered up to 0350, no drafts; 186 applied on live, 0350 not yet deployed), applied in order, checksummed once applied (never edit an applied one) |
 | Deployment | `deploy/` | scripts, nginx, systemd units, Keycloak theme and realm. **`deploy/README.md` is the server manual** |
 | Planning and evidence | `docs/` | `00_README.md` index; `10_owner_decisions.md` = what's still open for the owner; `08_verification_log.md` |
 
@@ -34,8 +46,9 @@ over. It holds no passwords, keys or private links; those stay where this file s
 
 ### Test counts at the last full runs
 
-- API and database: 318 files, 3,720 passed, plus 1 known skip (23 Nov, release 22). It takes about 75 minutes on a busy machine.
-- Web: 1,489 of 1,489 (23 Nov, release 21).
+- API and database: 331 files, 3,779 passed, plus 1 known skip (30 Nov, release 24). About 100 minutes on 4 workers.
+- Web: 1,518 of 1,518 in 88 files (30 Nov, release 24).
+- In a browser (local copy, synthetic data): 18 of 18 workflow steps and 1,008 screens of 7 roles with no errors (30 Nov).
 - Type check and lint are clean.
 
 ---
@@ -122,6 +135,7 @@ H="SHA256:iBOHtAN/noGmtnuD8ZsuBbPuY96CMcCP5LAwnsEy5MM"
 | 21 | 23 Nov | `67e061a` | FR-096: role scope always visible in the top bar (company name hides below 1180 px wide) |
 | 22 | 23 Nov | `64fec6d` | bug fixes: user-account screens get a longer time limit (Keycloak is slow), no false error logs after a timeout; virus-signature update moved to the night |
 | 23 | 23 Nov | `175c948` | API waits up to 10 minutes for sign-in after a restart; off-server backup script (waiting for setup) |
+| 24 | 30 Nov | `e205fe7` | the 26 code gaps of the 28 Nov BRD test report fixed (reminder timing, dated fallback reviewers, tax input approval and adjustments, Form 16 Part B, increment cycle group rules, arrears for corrections, expense history and receipt freeze, attendance for a date, late punches, biometric preview, payroll JV and statutory screens; I-90, I-93–I-98; migrations 0320–0345). Password recovery (FR-001) and Brevo email had been switched on live on 29 Nov |
 
 Each release was checked before and after installing: tests, then on the server the services, `/ready`, the public pages, error log
 lines, and the live web files compared with the build file by file.
@@ -216,7 +230,7 @@ console.log(`${same} same, ${differ} different, of ${files.length}`);
 
 ## 6. Next step waiting on the owner: off-server backups
 
-The code is live (release 23). The nightly backup sends an encrypted copy off the server once the setup file exists. Until then,
+The code is live (release 24). The nightly backup sends an encrypted copy off the server once the setup file exists. Until then,
 backups stay only on the server's own disk.
 
 **Owner, in the Oracle Cloud console:**

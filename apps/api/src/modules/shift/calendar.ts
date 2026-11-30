@@ -11,7 +11,7 @@
 //
 // Workflow waits count "business days" on "the company calendar" (DF03). Approval reminders and escalations
 // (notification/reminders.ts) count the working days of the request employee's location calendar here (FR-061; docs/03 I-98,
-// decided under owner delegation, 6 Nov 2026); payroll hold escalations (payroll/holds.ts) still keep Monday to Friday.
+// decided under owner delegation, 6 Nov 2026), and so do payroll hold escalations (payroll/holds.ts; FR-101, H2; I-99).
 //
 // A calendar change is applied to a day only when that day is next evaluated (I-04's rule): HR reprocesses the dates
 // `evaluatedDays` lists, and a day a processed payroll used stays as it is (I-54).

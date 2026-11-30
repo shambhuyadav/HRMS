@@ -16,6 +16,7 @@ export type BadRows = Record<
   | 'headBinding'
   | 'lineage'
   | 'confirmationAction'
+  | 'confirmedBeforeJoining'
   | 'historyDecision'
   | 'historyBasis'
   | 'receipt'
@@ -102,6 +103,16 @@ export async function plantStoredRows(db: pg.ClientBase): Promise<Planted> {
     const [mineCase, otherCase] = [await confirmationCase(), await confirmationCase()];
     const confirmationAction = await action(mineCase, await decisionOf('employee_confirmation', otherCase.txn));
     await action(otherCase, await decisionOf('employee_confirmation', otherCase.txn));
+
+    // 0345: a confirmation dated before the employee joined, beside one dated on the joining day. Each carries its own case's
+    // decision, so the provenance guard above has nothing to say about either.
+    const confirmed = async (actualDate: string) => {
+      const c = await confirmationCase();
+      await row('employee', { id: c.employee, employee_code: `GL-CONF-${actualDate}`, display_name: 'Synthetic', joining_date: '2026-01-01', employment_type_id: randomUUID(), status_id: randomUUID(), created_by: actor });
+      return row('confirmation_action', { confirmation_id: c.id, employee_id: c.employee, approval_decision_id: await decisionOf('employee_confirmation', c.txn), action: 'CONFIRMED', prior_due_date: '2026-07-01', new_due_date: '2026-07-01', actual_confirmation_date: actualDate, reason: 'Synthetic' });
+    };
+    const confirmedBeforeJoining = await confirmed('2025-12-31');
+    await confirmed('2026-01-01');
 
     const arrangement = (employee: string, from: string, to: string | null) => row('salary_arrangement', { employee_id: employee, effective_from: from, effective_to: to, annual_ctc: '12', monthly_gross: '1', currency_code: 'INR' });
     const incrementCase = async () => {
@@ -203,7 +214,7 @@ export async function plantStoredRows(db: pg.ClientBase): Promise<Planted> {
     return {
       company,
       foreignCompany,
-      bad: { ownerApart, stateApart, rootless, headBinding, lineage, confirmationAction, historyDecision, historyBasis, receipt, subject, currency, creatorNotRecorded, creatorMissing, account, policyCompany, manifest, event: event2, segmentCurrency, valuationDate },
+      bad: { ownerApart, stateApart, rootless, headBinding, lineage, confirmationAction, confirmedBeforeJoining, historyDecision, historyBasis, receipt, subject, currency, creatorNotRecorded, creatorMissing, account, policyCompany, manifest, event: event2, segmentCurrency, valuationDate },
       keptRecord,
     };
   } finally {

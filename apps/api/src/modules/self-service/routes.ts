@@ -16,6 +16,8 @@ import {
 } from './service.js';
 
 const uuid = { type: 'string', format: 'uuid' } as const;
+/** The longest extension input read before the digits rule applies: the employee routes' bound, room for spaces around 8 digits. */
+const WORK_PHONE_EXTENSION_INPUT_MAX_LENGTH = 20;
 const idParams = { type: 'object', required: ['id'], properties: { id: uuid } } as const;
 const decisionBody = {
   type: 'object',
@@ -44,6 +46,9 @@ export async function selfServiceRoutes(app: FastifyInstance, opts: { db: Databa
           properties: {
             displayName: { type: 'string', minLength: 1, maxLength: 200 },
             workEmail: { type: 'string', minLength: 3, maxLength: 254 },
+            // DF16 work phone extension (I-100; 0350): null asks to clear it. Its digits rule is the service's, so a bad value is
+            // refused with the employee record's own code (INVALID_WORK_PHONE_EXTENSION), not a bare schema error.
+            workPhoneExtension: { type: ['string', 'null'], maxLength: WORK_PHONE_EXTENSION_INPUT_MAX_LENGTH },
             // DF03: the rejected request this one raises again.
             predecessorRequestId: uuid,
           },

@@ -718,4 +718,45 @@ describe.runIf(isModuleActive('payroll'))('salary holds (FR-101, DB110, H2)', ()
     // Reminders stay daily whatever the cadence.
     expect((await h.db.query(`select 1 from outbox_event where topic = 'payroll_hold.reminder' and aggregate_id = $1`, [proposal.id])).rowCount).toBe(9);
   });
+
+  it('FR-101: escalations count the working days of the employee’s location calendar: its holiday is not a business day, another location’s still is', async () => {
+    // A payment safety block (no bank instruction) is unresolved from processing and keeps the H2 defaults of 2, then every 5.
+    const dept = await department('HD_CALENDAR');
+    const blocked = await paid(dept, '16000');
+    const { records } = await processed('2026-10', dept, [blocked]);
+    const safety = (await holdsOn(records[blocked]!)).find((x) => x.hold_kind === 'PAYMENT_SAFETY_BLOCK')!;
+    const holiday = async (locationId: string, holidayDate: string) => {
+      const res = await h.call(hr, 'POST', '/v1/holidays', { locationId, holidayDate, name: 'Synthetic holiday' });
+      expect(res.statusCode, res.body).toBe(201);
+    };
+    const north = (await h.one<{ id: string }>(`insert into location (company_id, code, name, active) values ($1, 'HD_NORTH', 'HD_NORTH', true) returning id`, [A.id])).id;
+    // The employee works at the company's HQ location: its holiday on Tuesday 7 Jan 2031; another location's on Wednesday 8 Jan.
+    const monday = '2031-01-06';
+    await holiday(A.loc, '2031-01-07');
+    await holiday(north, '2031-01-08');
+    await h.db.query(`update payroll_hold set unresolved_since = $2 where id = $1`, [safety.id, monday]);
+    const run = (day: string) => runPayrollHoldReviews(h.pool, A.id, day, systemUser);
+    const escalations = async () =>
+      (await h.db.query<{ payload: { number: number; waitingDays: number } }>(`select payload from outbox_event where topic = 'payroll_hold.escalation' and aggregate_id = $1 order by created_at, seq`, [safety.id])).rows.map(
+        (x) => [x.payload.number, x.payload.waitingDays],
+      );
+
+    // Business days after Mon 6 Jan 2031: Tue 7 is the HQ holiday (0), Wed 8 counts (1), Thu 9 (2) -> the first escalation.
+    // Monday to Friday would have escalated on Wed 8.
+    await run(addDays(monday, 1));
+    await run(addDays(monday, 2));
+    expect(await escalations()).toEqual([]);
+    await run(addDays(monday, 3));
+    expect(await escalations()).toEqual([[1, 2]]);
+    // Then 5 more, the weekend skipped: Fri 10 (3), Mon 13 (4), Tue 14 (5), Wed 15 (6), Thu 16 (7).
+    for (let d = 4; d <= 9; d++) await run(addDays(monday, d));
+    expect(await escalations()).toEqual([[1, 2]]);
+    await run(addDays(monday, 10));
+    // A rerun of the same day raises nothing again.
+    await run(addDays(monday, 10));
+    expect(await escalations()).toEqual([
+      [1, 2],
+      [2, 7],
+    ]);
+  });
 });

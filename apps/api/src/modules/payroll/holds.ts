@@ -26,6 +26,7 @@ import { type Database, withTransaction } from '../../db/transaction.js';
 import { HttpError, notFound } from '../../http/errors.js';
 import { reassertAccess } from '../../http/guard.js';
 import { type AccessGrant, employeeScopePredicate, SqlParams } from '../access/authorize.js';
+import { workingDaySql } from '../shift/calendar.js';
 import { cancelActiveApproval, decideTask, lockTransaction, myOpenTasks, startApproval } from '../workflow/engine.js';
 import { bankChecks, bankRevisionApprovers } from './bank.js';
 import {
@@ -773,8 +774,11 @@ export async function holdTasks(db: Queryable, grant: AccessGrant) {
  * automatic safety block, both for the fallback reviewers, from the day they became unresolved), its first
  * escalation once it has been unresolved for 2 business days and a further escalation every 5 business days after
  * that, or the shorter intervals the hold copied from its criterion revision (0255; a safety block keeps 2 and 5).
- * Business days are Monday to Friday on the company calendar date (as for the approval reminders). Each
- * occurrence has its own outbox key, so reruns never duplicate; work runs in bounded pages, each its own transaction.
+ * Business days (H2; DF03 "Business days follow the company calendar"; docs/03 I-99, decided under owner delegation,
+ * 6 Nov 2026) are the working days of the location calendar of the hold's employee, counted as the approval reminders
+ * count them (I-98; shift/calendar.ts: the location's weekly offs, Saturday and Sunday by default, and its active
+ * holidays). Each occurrence has its own outbox key, so reruns never duplicate: an escalation already raised keeps its
+ * number when a holiday is added later. Work runs in bounded pages, each its own transaction.
  */
 export async function runPayrollHoldReviews(db: Database, companyId: string, localDate: string, systemUserId: string) {
   requireDate(localDate, 'date');
@@ -809,15 +813,17 @@ export async function runPayrollHoldReviews(db: Database, companyId: string, loc
   let after: string | null = null;
   for (;;) {
     const page: { reminders: number; escalations: number; last: string | null; size: number } = await withTransaction(db, async (tx) => {
+      // The hold is aliased "hold", not "h": the calendar fragment names the holiday table h inside its own subquery.
       const open = (
         await tx.query<{ id: string; state: string; hold_kind: string; transaction_id: string; unresolved_since: string; business_days: number; first: number; every: number }>(
-          `select h.id, h.state, h.hold_kind, h.transaction_id, to_char(h.unresolved_since, 'YYYY-MM-DD') as unresolved_since,
-                  (select count(*)::int from generate_series(h.unresolved_since + 1, $2::date, interval '1 day') g (d) where extract(isodow from g.d) < 6) as business_days,
-                  coalesce(h.first_escalation_business_days, $5)::int as first, coalesce(h.escalation_interval_business_days, $6)::int as every
-             from payroll_hold h
-            where h.company_id = $1 and h.unresolved_since is not null and h.unresolved_since <= $2::date and ($3::uuid is null or h.id > $3::uuid)
-              and (h.state in ('PROPOSED', 'EXPIRED_REVIEW') or (h.state = 'APPROVED_ACTIVE' and h.hold_kind = 'PAYMENT_SAFETY_BLOCK'))
-            order by h.id limit $4`,
+          `select hold.id, hold.state, hold.hold_kind, hold.transaction_id, to_char(hold.unresolved_since, 'YYYY-MM-DD') as unresolved_since,
+                  (select count(*)::int from generate_series(hold.unresolved_since + 1, $2::date, interval '1 day') g (day)
+                    where ${workingDaySql('g.day', 'hold.employee_id', '$1')}) as business_days,
+                  coalesce(hold.first_escalation_business_days, $5)::int as first, coalesce(hold.escalation_interval_business_days, $6)::int as every
+             from payroll_hold hold
+            where hold.company_id = $1 and hold.unresolved_since is not null and hold.unresolved_since <= $2::date and ($3::uuid is null or hold.id > $3::uuid)
+              and (hold.state in ('PROPOSED', 'EXPIRED_REVIEW') or (hold.state = 'APPROVED_ACTIVE' and hold.hold_kind = 'PAYMENT_SAFETY_BLOCK'))
+            order by hold.id limit $4`,
           [companyId, localDate, after, REVIEW_PAGE, FIRST_ESCALATION_BUSINESS_DAYS, ESCALATION_INTERVAL_BUSINESS_DAYS],
         )
       ).rows;

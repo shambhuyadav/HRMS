@@ -52,7 +52,8 @@ interface WorkSummary {
 interface ProfileChangeView {
   employeeName: string;
   employeeCode: string;
-  requested: Record<string, string>;
+  /** null asks to clear the value; only the work phone extension can be cleared (I-100). */
+  requested: Record<string, string | null>;
   currentValues: Record<string, string | null> | null;
   recordNow: Record<string, string | null> | null;
 }
@@ -183,7 +184,9 @@ function TaskQueue({ queue }: { queue: Queue }) {
 }
 
 const statusText = (code: string) => code.replace(/_/g, ' ').toLowerCase();
-const PROFILE_FIELD_LABEL: Record<string, string> = { displayName: 'Display name', workEmail: 'Work email' };
+const PROFILE_FIELD_LABEL: Record<string, string> = { displayName: 'Display name', workEmail: 'Work email', workPhoneExtension: 'Work phone extension' };
+/** How a request to clear a value (null) reads in the Requested column. */
+const PROFILE_CLEARED_WORDS = 'None (remove it)';
 
 /** What the task decides, from the summary or request the queue endpoint returned with it. */
 function TaskDetails({ task: t }: { task: Task }) {
@@ -239,7 +242,7 @@ function TaskDetails({ task: t }: { task: Task }) {
                     </>
                   )}
                 </TableCell>
-                <TableCell>{r.requested[field]}</TableCell>
+                <TableCell>{r.requested[field] ?? PROFILE_CLEARED_WORDS}</TableCell>
               </TableRow>
             );
           })}

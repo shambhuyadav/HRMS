@@ -93,6 +93,65 @@ describe('My record (FR-059)', () => {
     expect(screen.queryByText('Ask for a change')).toBeNull();
     expect(screen.queryByText('Request link')).toBeNull();
   });
+
+  // DF16 work phone extension in the request (I-100; 0350): the field starts with the record's value, so emptying it asks to clear it.
+  const withExtension = { ...routes, 'GET /v1/employees/emp-1': { ...routes['GET /v1/employees/emp-1'], workPhoneExtension: '40217' } };
+  const extensionField = () => screen.getByLabelText('Work phone extension') as HTMLInputElement;
+  const sentBodies = (calls: Call[]) => calls.filter((c) => c.method === 'POST' && c.url === '/v1/me/profile-changes').map((c) => c.body);
+
+  it('FR-059: shows the current work phone extension, sends a changed one, and asks to clear it when the field is emptied', async () => {
+    session.permissions = ['profile_change.submit.operational', 'profile_change.read.operational'];
+    const calls = mockApi(withExtension);
+    renderPage(<MyProfilePage />);
+    expect((await screen.findByText('Work phone extension', { selector: 'dt' })).nextElementSibling!.textContent).toBe('40217');
+    expect(extensionField().value).toBe('40217');
+    expect(extensionField().getAttribute('inputmode')).toBe('numeric');
+
+    // Untouched, it is not sent with another change.
+    fireEvent.change(screen.getByLabelText('New display name'), { target: { value: 'Synthetic Renamed' } });
+    fireEvent.click(screen.getByText('Send for review'));
+    await waitFor(() => expect(sentBodies(calls)).toHaveLength(1));
+    expect(sentBodies(calls)[0]).toEqual({ displayName: 'Synthetic Renamed' });
+
+    await waitFor(() => expect(extensionField().value).toBe('40217'));
+    // Digits only: the form holds back anything else before it is sent.
+    fireEvent.change(extensionField(), { target: { value: '12a4' } });
+    expect(extensionField().validity.patternMismatch).toBe(true);
+    fireEvent.click(screen.getByText('Send for review'));
+    fireEvent.change(extensionField(), { target: { value: '51234' } });
+    expect(extensionField().validity.valid).toBe(true);
+    fireEvent.click(screen.getByText('Send for review'));
+    await waitFor(() => expect(sentBodies(calls)).toHaveLength(2));
+    expect(sentBodies(calls)[1]).toEqual({ workPhoneExtension: '51234' });
+
+    await waitFor(() => expect(extensionField().value).toBe('40217'));
+    fireEvent.change(extensionField(), { target: { value: '' } });
+    fireEvent.click(screen.getByText('Send for review'));
+    await waitFor(() => expect(sentBodies(calls)).toHaveLength(3));
+    expect(sentBodies(calls)[2]).toEqual({ workPhoneExtension: null });
+  });
+
+  it('FR-059: the work phone extension typed back to the record’s value asks nothing, and a request to clear it reads as such', async () => {
+    session.permissions = ['profile_change.submit.operational', 'profile_change.read.operational'];
+    mockApi({ ...withExtension, 'GET /v1/employees/emp-1/profile-changes': { items: [{ id: 'pc-3', requested: { workPhoneExtension: null }, state: 'SUBMITTED', submittedAt: '2026-11-20T05:00:00Z' }] } });
+    renderPage(<MyProfilePage />);
+    expect(await screen.findByText(/Work phone extension: none \(remove it\)/)).toBeTruthy();
+    expect(((await screen.findByLabelText('Work phone extension')) as HTMLInputElement).value).toBe('40217');
+    fireEvent.change(extensionField(), { target: { value: '4021' } });
+    expect((screen.getByText('Send for review') as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.change(extensionField(), { target: { value: '40217' } });
+    expect((screen.getByText('Send for review') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('FR-059: offers no work phone extension when the own record does not return it', async () => {
+    session.permissions = ['profile_change.submit.operational', 'profile_change.read.operational'];
+    mockApi(routes);
+    renderPage(<MyProfilePage />);
+    expect(await screen.findByText('SYN-1')).toBeTruthy();
+    expect(screen.getByLabelText('New display name')).toBeTruthy();
+    expect(screen.queryByLabelText('Work phone extension')).toBeNull();
+    expect(screen.queryByText('Work phone extension')).toBeNull();
+  });
 });
 
 describe('My attendance (FR-059, FR-021)', () => {

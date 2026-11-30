@@ -76,6 +76,14 @@ const INSERT_ONLY_GUARDS: { table: string; rule: string; from: string; refused: 
     refused: 'not hrms_decision_of_transaction(c.company_id, c.approval_decision_id, k.transaction_id)',
   },
   {
+    // 0345 (BR-030): a confirmation is never dated before joining. The history is append-only, so a row written before the guard
+    // stays as it was; the employee's joining date may have been corrected since, which is for the data owner to judge.
+    table: 'confirmation_action',
+    rule: 'confirmation_action_not_before_joining',
+    from: `confirmation_action c join employee e on e.company_id = c.company_id and e.id = c.employee_id`,
+    refused: 'c.actual_confirmation_date < e.joining_date',
+  },
+  {
     table: 'increment_history',
     rule: 'increment_history_provenance',
     from: `increment_history c

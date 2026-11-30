@@ -474,7 +474,8 @@ export interface UpdateEmployeeInput {
  * clears it. The route schema already refuses anything else; the database check holds the same rule for every writer.
  */
 export const WORK_PHONE_EXTENSION_PATTERN = '^\\s*[0-9]{1,8}\\s*$';
-function workExtension(value: string | null | undefined): string | null {
+/** The value to store, or null to clear it; refuses a bad one. The employee's own profile change request uses it too (FR-059; I-100). */
+export function workExtension(value: string | null | undefined): string | null {
   const v = value?.trim() ?? '';
   if (v === '') return null;
   if (!/^[0-9]{1,8}$/.test(v)) throw new HttpError(422, 'INVALID_WORK_PHONE_EXTENSION', 'A work phone extension is 1 to 8 digits', { field: 'workPhoneExtension' });

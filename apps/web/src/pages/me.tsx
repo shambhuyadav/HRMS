@@ -5,6 +5,7 @@ import { Hint } from '@/components/hint';
 import { RowActions, RowActionsCell } from '@/components/row-actions';
 import { StatusNote } from '@/components/status-note';
 import { Button } from '@/components/ui/button';
+import { FieldDescription } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -32,6 +33,8 @@ interface OwnRecord {
   employeeCode: string;
   displayName: string;
   workEmail: string | null;
+  /** DF16 work phone extension (I-89 item 5): operational data, absent from an answer that does not carry it. */
+  workPhoneExtension?: string | null;
   joiningDate: string;
   status: string;
   assignment?: { departmentName?: string; locationName?: string; designationName?: string } | null;
@@ -53,7 +56,8 @@ function ownFacts(r: OwnRecord): ProfileFact[] {
 }
 interface ProfileChange {
   id: string;
-  requested: { displayName?: string; workEmail?: string };
+  /** null asks to clear the value; only the work phone extension can be cleared (I-100). */
+  requested: { displayName?: string; workEmail?: string; workPhoneExtension?: string | null };
   state: string;
   submittedAt: string;
   predecessorRequestId?: string | null;
@@ -65,7 +69,13 @@ interface Link {
   requestedAt: string;
 }
 
-const LABEL: Record<string, string> = { displayName: 'Display name', workEmail: 'Work email' };
+const LABEL: Record<string, string> = { displayName: 'Display name', workEmail: 'Work email', workPhoneExtension: 'Work phone extension' };
+/** How a request to clear a value (null) reads in the list of requests. */
+const CLEARED_WORDS = 'none (remove it)';
+
+/** DF16 work phone extension (0240): digits only, 1 to 8 of them; the server refuses anything else (INVALID_WORK_PHONE_EXTENSION). */
+const EXTENSION_MAX_DIGITS = 8;
+const EXTENSION_DIGITS_PATTERN = `[0-9]{1,${EXTENSION_MAX_DIGITS}}`;
 
 export function MyProfilePage() {
   const { me, can } = useSession();
@@ -83,23 +93,41 @@ export function MyProfilePage() {
     queryFn: () => api<{ items: Link[] }>(`/v1/employees/${employeeId}/mobile-links`),
   });
   const [form, setForm] = useState({ displayName: '', workEmail: '' });
+  /**
+   * The work phone extension typed, or null while untouched: the field then shows the record's value. Unlike the other fields
+   * it starts filled in, so that emptying it can ask to clear the extension (I-100).
+   */
+  const [extension, setExtension] = useState<string | null>(null);
   const [raisingAgain, setRaisingAgain] = useState<string | null>(null);
   const [appRef, setAppRef] = useState('');
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ['me-profile-changes'] });
     void qc.invalidateQueries({ queryKey: ['me-links'] });
   };
+  // Offered only when the own record answers with it: it is operational data, and nothing is asked unseen.
+  const recordExtension = record.data?.workPhoneExtension;
+  const extensionOffered = recordExtension !== undefined;
+  const extensionShown = extension ?? recordExtension ?? '';
+  /** The extension part of the request: only a value that differs from the record; an emptied field asks to clear it (null). */
+  const extensionChange = (): { workPhoneExtension?: string | null } => {
+    const typed = extensionShown.trim();
+    if (!extensionOffered || typed === (recordExtension ?? '')) return {};
+    return { workPhoneExtension: typed === '' ? null : typed };
+  };
+  const asksSomething = form.displayName.trim() !== '' || form.workEmail.trim() !== '' || extensionChange().workPhoneExtension !== undefined;
   const request = useMutation({
     mutationFn: () =>
       api('/v1/me/profile-changes', {
         body: {
           ...(form.displayName.trim() ? { displayName: form.displayName.trim() } : {}),
           ...(form.workEmail.trim() ? { workEmail: form.workEmail.trim() } : {}),
+          ...extensionChange(),
           ...(raisingAgain ? { predecessorRequestId: raisingAgain } : {}),
         },
       }),
     onSuccess: () => {
       setForm({ displayName: '', workEmail: '' });
+      setExtension(null);
       setRaisingAgain(null);
       refresh();
     },
@@ -146,6 +174,12 @@ export function MyProfilePage() {
               <dt>Work email</dt>
               <dd>{r.workEmail ?? '—'}</dd>
             </div>
+            {r.workPhoneExtension !== undefined && (
+              <div>
+                <dt>Work phone extension</dt>
+                <dd>{r.workPhoneExtension ?? '—'}</dd>
+              </div>
+            )}
             <div>
               <dt>Joined</dt>
               <dd>{formatDate(r.joiningDate)}</dd>
@@ -182,7 +216,19 @@ export function MyProfilePage() {
               New work email
               <Input type="email" maxLength={254} value={form.workEmail} onChange={(e) => setForm({ ...form, workEmail: e.target.value })} />
             </FormField>
-            <Button type="submit" disabled={request.isPending || (!form.displayName.trim() && !form.workEmail.trim())}>
+            {extensionOffered && (
+              <FormField hint={<FieldDescription>Digits only, up to {EXTENSION_MAX_DIGITS}. Empty the field to ask for it to be removed.</FieldDescription>}>
+                Work phone extension
+                <Input
+                  inputMode="numeric"
+                  pattern={EXTENSION_DIGITS_PATTERN}
+                  maxLength={EXTENSION_MAX_DIGITS}
+                  value={extensionShown}
+                  onChange={(e) => setExtension(e.target.value)}
+                />
+              </FormField>
+            )}
+            <Button type="submit" disabled={request.isPending || !asksSomething}>
               Send for review
             </Button>
           </FormGrid>
@@ -202,7 +248,7 @@ export function MyProfilePage() {
               <li key={c.id}>
                 <div>
                   {Object.entries(c.requested)
-                    .map(([k, v]) => `${LABEL[k] ?? k}: ${v}`)
+                    .map(([k, v]) => `${LABEL[k] ?? k}: ${v ?? CLEARED_WORDS}`)
                     .join(' · ')}{' '}
                   <StateBadge state={c.state} /> <Hint as="span">{formatDate(c.submittedAt)}</Hint>
                   <RaisedAgainHint predecessorRequestId={c.predecessorRequestId} />
@@ -223,6 +269,8 @@ export function MyProfilePage() {
                       onClick={() => {
                         request.reset();
                         setForm({ displayName: c.requested.displayName ?? '', workEmail: c.requested.workEmail ?? '' });
+                        // An extension not asked about stays untouched; one asked to be cleared comes back as an empty field.
+                        setExtension(c.requested.workPhoneExtension === undefined ? null : (c.requested.workPhoneExtension ?? ''));
                         setRaisingAgain(c.id);
                       }}
                     >

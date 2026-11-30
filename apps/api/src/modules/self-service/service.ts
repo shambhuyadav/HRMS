@@ -12,13 +12,22 @@ import { reassertAccess } from '../../http/guard.js';
 import { type AccessGrant, canAccessEmployee } from '../access/authorize.js';
 import { predecessorRequestSql, rejectedPredecessor } from '../workflow/predecessor.js';
 import { amendRecord, refuseIfPayrollLocked } from '../attendance/service.js';
-import { updateEmployee } from '../employee/service.js';
+import { updateEmployee, workExtension } from '../employee/service.js';
 import { cancelActiveApproval, type Decision, decideTask, lockTransaction, myOpenTasks, startApproval } from '../workflow/engine.js';
 import { ownEmployee } from '../access/grant.js';
 
-/** DF04 permitted operational fields for self-service requests (initial set; extending it is a configuration change). */
-export const PROFILE_FIELDS = ['displayName', 'workEmail'] as const;
-export type ProfileChanges = Partial<Record<(typeof PROFILE_FIELDS)[number], string>>;
+/**
+ * DF04 permitted operational fields for self-service requests (initial set; extending it is a configuration change). The work
+ * phone extension joined on 30 Nov 2026 (DF16; I-89 item 5; I-100; 0350): operational like the work email, changed under the same
+ * employee.update.operational right, so the reviewer who decides the request can also apply it.
+ */
+export const PROFILE_FIELDS = ['displayName', 'workEmail', 'workPhoneExtension'] as const;
+/** What a request asks. Only the extension can be cleared: null asks HR to remove it (I-100). */
+export interface ProfileChanges {
+  displayName?: string | undefined;
+  workEmail?: string | undefined;
+  workPhoneExtension?: string | null | undefined;
+}
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -56,12 +65,22 @@ export async function requestProfileChange(tx: Queryable, grant: AccessGrant, ch
     if (!EMAIL.test(email) || email.length > 254) throw new HttpError(422, 'INVALID_WORK_EMAIL', 'The work email is not valid');
     requested.workEmail = email;
   }
+  if (changes.workPhoneExtension !== undefined) {
+    // The employee record's own rule and refusal (INVALID_WORK_PHONE_EXTENSION; 0240): trimmed, 1 to 8 digits. null, or a
+    // value left empty, asks to clear it and is held as null, which the 0350 check accepts.
+    requested.workPhoneExtension = workExtension(changes.workPhoneExtension);
+  }
   const current = (
-    await tx.query<{ display_name: string; work_email: string | null }>(`select display_name, work_email from employee where company_id = $1 and id = $2`, [grant.companyId, employeeId])
+    await tx.query<{ display_name: string; work_email: string | null; work_phone_extension: string | null }>(
+      `select display_name, work_email, work_phone_extension from employee where company_id = $1 and id = $2`,
+      [grant.companyId, employeeId],
+    )
   ).rows[0];
   if (!current) throw notFound();
   if (requested.displayName === current.display_name) delete requested.displayName;
   if (requested.workEmail === (current.work_email ?? undefined)) delete requested.workEmail;
+  // Asking to clear an extension the record does not have is no change either (null equals null).
+  if (requested.workPhoneExtension !== undefined && requested.workPhoneExtension === current.work_phone_extension) delete requested.workPhoneExtension;
   if (Object.keys(requested).length === 0) throw new HttpError(422, 'NO_CHANGE', 'Nothing differs from the current record');
   const predecessor = await rejectedPredecessor(tx, grant.companyId, 'profile_change_request', employeeId, changes.predecessorRequestId);
 
@@ -75,7 +94,15 @@ export async function requestProfileChange(tx: Queryable, grant: AccessGrant, ch
     await tx.query<{ id: string }>(
       `insert into profile_change_request (company_id, employee_id, transaction_id, requested, current_values, state, created_by, updated_by)
        values ($1, $2, $3, $4, $5, 'SUBMITTED', $6, $6) returning id`,
-      [grant.companyId, employeeId, transactionId, requested, { displayName: current.display_name, workEmail: current.work_email }, grant.userId],
+      [
+        grant.companyId,
+        employeeId,
+        transactionId,
+        requested,
+        // The values seen at request, so the reviewer sees what changed since (requests before 0350 have no extension here).
+        { displayName: current.display_name, workEmail: current.work_email, workPhoneExtension: current.work_phone_extension },
+        grant.userId,
+      ],
     )
   ).rows[0]!.id;
   const { taskId } = await startApproval(tx, { companyId: grant.companyId, kind: 'profile_change', transactionId, ownerEmployeeId: employeeId, actorUserId: grant.userId });
@@ -148,7 +175,7 @@ export async function profileChangeTasks(db: Queryable, grant: AccessGrant) {
   const rows = (
     await db.query<{ transactionId: string } & Record<string, unknown>>(
       `select p.transaction_id as "transactionId", ${profileColumns},
-              json_build_object('displayName', e.display_name, 'workEmail', e.work_email) as "recordNow"
+              json_build_object('displayName', e.display_name, 'workEmail', e.work_email, 'workPhoneExtension', e.work_phone_extension) as "recordNow"
          from profile_change_request p join employee e on e.company_id = p.company_id and e.id = p.employee_id
         where p.company_id = $1 and p.transaction_id = any($2::uuid[])`,
       [grant.companyId, tasks.map((t) => t.transactionId)],
@@ -173,7 +200,8 @@ export async function decideProfileChange(tx: Queryable, grant: AccessGrant, tas
 
   const outcome = result.outcome === 'APPROVED' ? 'APPROVED' : 'REJECTED';
   if (outcome === 'APPROVED') {
-    // The ordinary update path applies the change with its own history, audit and event.
+    // The ordinary update path applies the change with its own history, audit and event. Every requestable field is in the
+    // operational group (the extension too, I-100), so the step's right, employee.update.operational, is all it needs.
     const version = (await tx.query<{ version: number }>(`select version from employee where company_id = $1 and id = $2`, [grant.companyId, r.employee_id])).rows[0]!.version;
     await updateEmployee(tx, grant, r.employee_id, { expectedVersion: version, ...r.requested });
   }
