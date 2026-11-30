@@ -351,7 +351,7 @@ export function ReportingSettingsScreen() {
       <Hint>
         Dated company settings. A dashboard count of people that cannot be opened record by record is shown as “fewer than N” while it is between 1 and N − 1 (1 shows every count). The
         dashboard lists the selected role’s own actions of the last days given here, and the salary progression chart spans this many financial years unless asked otherwise. An
-        expense claim’s final decision falls due this many business days (Monday to Friday) after the claim reaches its finance or high-value step; a claim keeps the period in force
+        expense claim’s final decision falls due this many business days (working days of the claimant’s location) after the claim reaches its finance or high-value step; a claim keeps the period in force
         on the day it arrived, and the period changes no approval or escalation. A change starts today or later and keeps every earlier revision.
       </Hint>
       {current && (

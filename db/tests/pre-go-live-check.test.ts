@@ -7,7 +7,7 @@ import { CREATOR_NOT_RECORDED_ID } from '../../apps/api/src/audit/actors.js';
 import { seedDevCompany } from '../../apps/api/src/dev/seed.js';
 import { migrate } from '../migrate.js';
 import { type FindingCode, type GoLiveReport, preGoLiveCheck, runPreGoLiveCheck, scanStoredRows, withReadOnlySnapshot } from '../pre-go-live-check.js';
-import { PERSON, PERSON_CODE, type Planted, plantStoredRows, RUN_KEY } from './pre-go-live.fixtures.js';
+import { PERSON, PERSON_CODE, type Planted, plantApprovedArrears, plantStoredRows, RUN_KEY } from './pre-go-live.fixtures.js';
 import { startEmptyTestDatabase, startTestDatabase, type TestDatabase } from './test-database.js';
 
 const TARGET = 'HRMS_CHECK_DATABASE_URL';
@@ -43,7 +43,7 @@ describe('a database just migrated', () => {
     const { scanned } = await preGoLiveCheck(db);
     expect(scanned.foreignKeys).toBeGreaterThan(1000);
     expect(scanned.transactionKinds).toBe((await db.query('select 1 from transaction_kind')).rowCount);
-    expect(scanned.guards).toBe(9);
+    expect(scanned.guards).toBe(10);
     expect(scanned.creatorTables).toBeGreaterThan(200);
   });
 
@@ -157,6 +157,7 @@ describe('a database upgraded with one bad row of each kind', () => {
   let db: pg.Client;
   let tooEarly: unknown;
   let planted: Planted;
+  let arrearsZeroPay: string;
   let report: GoLiveReport;
   let printed: { code: number; text: string };
 
@@ -173,6 +174,7 @@ describe('a database upgraded with one bad row of each kind', () => {
     tooEarly = await preGoLiveCheck(db).catch((e: unknown) => e);
     planted = await plantStoredRows(db);
     await migrate(db);
+    arrearsZeroPay = await plantApprovedArrears(db, planted);
     // A check never proved, which a row breaks. A real one (0005, 0117) cannot be planted here: it is older than this starting point.
     await db.query(`alter table company add constraint go_live_probe check (code <> 'GL_B') not valid`);
     report = await preGoLiveCheck(db, 'named');
@@ -185,7 +187,7 @@ describe('a database upgraded with one bad row of each kind', () => {
 
   it('refuses a database from before the guards it reads', () => {
     expect(tooEarly).toBeInstanceOf(Error);
-    expect((tooEarly as Error).message).toMatch(/^Needs migrations through 0151; this database is at 01[0-3]\d_/);
+    expect((tooEarly as Error).message).toMatch(/^Needs migrations through 0345; this database is at 01[0-3]\d_/);
   });
 
   it('finds a root whose employee differs from its transaction owner (0142)', () => {
@@ -218,7 +220,7 @@ describe('a database upgraded with one bad row of each kind', () => {
     expect(proved.length).toBeGreaterThan(0);
   });
 
-  it('finds what a guard on new rows never read (0140, 0143, 0151, 0172, 0173, 0345)', () => {
+  it('finds what a guard on new rows never read (0140, 0143, 0151, 0172, 0173, 0336, 0345)', () => {
     reported('GUARD_BROKEN', 'payroll_run', 'payroll_run_lineage_guard', [planted.bad.lineage]);
     reported('GUARD_BROKEN', 'confirmation_action', 'confirmation_action_provenance', [planted.bad.confirmationAction]);
     reported('GUARD_BROKEN', 'confirmation_action', 'confirmation_action_not_before_joining', [planted.bad.confirmedBeforeJoining]);
@@ -228,6 +230,7 @@ describe('a database upgraded with one bad row of each kind', () => {
     reported('GUARD_BROKEN', 'biometric_ingest_event', 'biometric_event_link_covers', [planted.bad.event]);
     reported('GUARD_BROKEN', 'payroll_record', 'payroll_record_segment_currency', [planted.bad.segmentCurrency]);
     reported('GUARD_BROKEN', 'payroll_record', 'payroll_record_valuation_date', [planted.bad.valuationDate]);
+    reported('GUARD_BROKEN', 'payroll_arrears_case', 'payroll_arrears_case_valuation_guard', [arrearsZeroPay]);
   });
 
   it('an upgrade to 0172 leaves a stored segment in another currency where it is, and refuses the next one', async () => {

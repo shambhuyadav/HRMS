@@ -11,8 +11,8 @@ import { assertNoDevelopmentSeed, assertNotDevelopmentDatabase, databaseIdentity
 import { foreignKeys, quote } from './tests/catalogue.fixtures.js';
 
 const TARGET_SETTING = 'HRMS_CHECK_DATABASE_URL';
-/** The last migration whose guards this reads. */
-const REQUIRED_MIGRATION = '0151';
+/** The last migration whose guards this reads (0336 added the columns its arrears rule reads). */
+const REQUIRED_MIGRATION = '0345';
 const ID_LIMIT = 20;
 
 export type FindingCode =
@@ -138,6 +138,23 @@ const INSERT_ONLY_GUARDS: { table: string; rule: string; from: string; refused: 
        where s.company_id = c.company_id and s.record_id = c.id and a.effective_from > s.segment_start)
       or c.salary_arrangement_id is distinct from (
         select s.salary_arrangement_id from payroll_record_segment s where s.company_id = c.company_id and s.record_id = c.id order by s.segment_end desc limit 1))`,
+  },
+  {
+    // 0336 (FR-035; I-95): an arrears case is never decided against an arrangement without monthly salary components, which the
+    // calculation would value as zero pay. The guard reads a case when it is raised and again when it is approved, so a case still
+    // submitted is refused at its decision; one approved or already applied before the guard stands, and only its data owner can
+    // say what it should have valued. The rule repeats the guard's: the source revision, then every arrangement of the origin
+    // record over the days the case covers.
+    table: 'payroll_arrears_case',
+    rule: 'payroll_arrears_case_valuation_guard',
+    from: 'payroll_arrears_case c',
+    refused: `c.state in ('APPROVED', 'APPLIED') and (not exists (
+      select 1 from salary_component sc where sc.company_id = c.company_id and sc.salary_arrangement_id = c.source_arrangement_id and sc.basis = 'MONTHLY')
+      or exists (
+        select 1 from payroll_record_segment s
+         where s.company_id = c.company_id and s.record_id = c.origin_payroll_record_id
+           and s.segment_start <= c.covered_to and s.segment_end >= c.covered_from
+           and not exists (select 1 from salary_component sc where sc.company_id = s.company_id and sc.salary_arrangement_id = s.salary_arrangement_id and sc.basis = 'MONTHLY')))`,
   },
 ];
 

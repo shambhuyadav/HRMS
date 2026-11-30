@@ -33,12 +33,21 @@ export type BadRows = Record<
   string
 >;
 
+/** A calculated record of April 2026 and the arrangement its one segment was calculated from. */
+interface CalculatedRecord {
+  id: string;
+  employee: string;
+  salary: string;
+}
+
 export interface Planted {
   company: string;
   foreignCompany: string;
   bad: BadRows;
   /** A calculated record keeping the 0172 rule, with real parents, so a write after the upgrade reaches that guard and no other. */
-  keptRecord: { id: string; employee: string; salary: string };
+  keptRecord: CalculatedRecord;
+  /** The origins of the arrears cases plantApprovedArrears writes: the zero-pay record's arrangement has no monthly components. */
+  arrearsOrigins: { run: string; actor: string; zeroPay: CalculatedRecord; kept: CalculatedRecord };
 }
 
 export async function plantStoredRows(db: pg.ClientBase): Promise<Planted> {
@@ -136,7 +145,7 @@ export async function plantStoredRows(db: pg.ClientBase): Promise<Planted> {
       company_id: company, id: draftRun, lineage_id: draftRun, revision: '1', supersedes_run_id: null, period_id: randomUUID(), calendar_id: randomUUID(), transaction_id: randomUUID(), state: 'DRAFT', scope_token: HASH, service_start: '2026-04-01', service_end: '2026-04-30', input_cutoff: '2026-04-30', payment_date: '2026-04-30', days_in_month: '30', currency_code: 'INR', currency_minor_unit: '2', member_count: '0', calculation_started_at: '2026-05-01T00:00:00Z', calculated_by: actor, attendance_basis: 'NOT_CONFIGURED', head_count: '0',
     });
     // 0173: a calculated record whose segment's arrangement starts after the segment (`salaryFrom`).
-    const recordWith = async (status: 'CALCULATED' | 'FAILED', segmentCurrency: string, salaryFrom = '2026-01-01') => {
+    const recordWith = async (status: 'CALCULATED' | 'FAILED', segmentCurrency: string, salaryFrom = '2026-01-01'): Promise<CalculatedRecord> => {
       const employee = newEmployee();
       const salary = await arrangement(employee, salaryFrom, null);
       const figures = status === 'CALCULATED' ? { salary_arrangement_id: salary, paid_units: '30', earnings: '0', reimbursements: '0', gross: '0', deductions: '0', net: '0', employer_contributions: '0' } : {};
@@ -148,6 +157,12 @@ export async function plantStoredRows(db: pg.ClientBase): Promise<Planted> {
     const keptRecord = await recordWith('CALCULATED', 'INR');
     await recordWith('FAILED', 'USD');
     const valuationDate = (await recordWith('CALCULATED', 'INR', '2026-11-01')).id;
+
+    // 0336: the origin records of two arrears cases (plantApprovedArrears), one calculated from an arrangement with no monthly salary
+    // components and one from an arrangement that carries them.
+    const zeroPayOrigin = await recordWith('CALCULATED', 'INR');
+    const keptOrigin = await recordWith('CALCULATED', 'INR');
+    await row('salary_component', { salary_arrangement_id: keptOrigin.salary, component_id: randomUUID(), amount: '1', basis: 'MONTHLY', created_by: actor });
 
     const lineOf = async (employee: string) => {
       const revision = await row('expense_revision', { claim_id: await claim(employee), revision: '1', currency_code: 'INR', purpose: 'Synthetic' });
@@ -216,7 +231,39 @@ export async function plantStoredRows(db: pg.ClientBase): Promise<Planted> {
       foreignCompany,
       bad: { ownerApart, stateApart, rootless, headBinding, lineage, confirmationAction, confirmedBeforeJoining, historyDecision, historyBasis, receipt, subject, currency, creatorNotRecorded, creatorMissing, account, policyCompany, manifest, event: event2, segmentCurrency, valuationDate },
       keptRecord,
+      arrearsOrigins: { run: draftRun, actor, zeroPay: zeroPayOrigin, kept: keptOrigin },
     };
+  } finally {
+    await db.query('set session_replication_role = origin');
+  }
+}
+
+/**
+ * 0336: an approved arrears case whose source revision has no monthly salary components, which the calculation would value as zero
+ * pay, beside one whose revision carries them. Call on the upgraded database; returns the first case's id.
+ *
+ * 0336 cannot upgrade a table that already holds arrears cases: its backfill switches off two triggers but not the deferred
+ * payroll_arrears_case_mirrors_transaction, whose queued events then refuse the re-enabling ALTER. Live passed 0336 holding none,
+ * and it cannot be changed now it is applied, so these cases are written after the upgrade, in replication mode, as a case
+ * approved before the guard would stand. Each source is the arrangement its origin record was calculated from: the whole month.
+ */
+export async function plantApprovedArrears(db: pg.ClientBase, planted: Planted): Promise<string> {
+  const shapes = await tableShapes(db);
+  const { run, actor, zeroPay, kept } = planted.arrearsOrigins;
+  const approved = async (origin: CalculatedRecord) => {
+    const id = randomUUID();
+    await insertRow(db, shapes, 'payroll_arrears_case', {
+      company_id: planted.company, id, employee_id: origin.employee, transaction_id: randomUUID(), source_arrangement_id: origin.salary, origin_payroll_record_id: origin.id,
+      origin_run_id: run, origin_period_id: randomUUID(), currency_code: 'INR', reason: 'Synthetic', submit_key: `go-live-${randomUUID()}`, state: 'APPROVED',
+      decided_at: '2026-05-02T00:00:00Z', decided_by: actor, created_by: actor, covered_from: '2026-04-01', covered_to: '2026-04-30',
+    });
+    return id;
+  };
+  await db.query('set session_replication_role = replica');
+  try {
+    const zeroPayCase = await approved(zeroPay);
+    await approved(kept);
+    return zeroPayCase;
   } finally {
     await db.query('set session_replication_role = origin');
   }

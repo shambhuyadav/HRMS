@@ -23,8 +23,13 @@ over. It holds no passwords, keys or private links; those stay where this file s
   - the employee's own profile change request now covers the work phone extension (I-100, migration 0350; it replaces the other
     session's draft 0246);
   - payroll hold escalations count business days on the employee's location calendar, so holidays are skipped (I-99);
-  - the pre-go-live check reports confirmations dated before joining (the 0345 rule);
+  - the due date of a final expense decision counts business days on the claimant's location calendar too (I-101);
+  - the pre-go-live check reports confirmations dated before joining (the 0345 rule) and approved arrears cases whose salary has
+    no monthly components (the 0336 rule); it now needs a database at 0345 or later;
   - register row I-92 (the dashboard figures of 0245) was reconstructed.
+
+  Known limit: migration 0336 cannot upgrade a database that already holds arrears cases. No database in use is affected: live
+  passed 0336 holding none, and a new database starts empty (docs/08 Run 38).
 
   Targeted tests pass. The full suites run before the next deploy.
 - **Health on 30 Nov 2026 after release 24:** all services active, `/ready` 200, no API or worker error lines, live web files identical

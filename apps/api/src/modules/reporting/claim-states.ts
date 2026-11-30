@@ -16,13 +16,17 @@
 //   Finance Reviewer "Operational expense states": '<returned>/<approved, awaiting payment>';
 //   Expense Finance Approver "Decision due tasks": claims at a financial step whose decision is due today or earlier. The due date
 //     is the claim's arrival at that step plus the dated reporting setting expense_decision_due_days (in force on the arrival
-//     date) in business days, Monday to Friday as DF03 counts them. Worked out when read: nothing is stored on the task.
+//     date) in business days. Worked out when read: nothing is stored on the task.
+// I-101 (decided under owner delegation, 6 Nov 2026; DF03 "business days" on "the company calendar"; H2): those business days are
+//   the working days of the claimant's location calendar (shift/calendar.ts), as approval reminders (I-98) and payroll hold
+//   escalations (I-99) count them, no longer Monday to Friday whatever the holidays.
 // Only states and dates leave here: the payment follow-up is read from the ledger and the payment states, never their amounts.
 import { type Paging, pageOf } from '../../db/paging.js';
 import type { Queryable } from '../../db/queryable.js';
 import { type AccessGrant, employeeScopePredicate, SqlParams } from '../access/authorize.js';
 import type { MetricResult } from '../dashboard/service.js';
 import { countOf } from '../dashboard/tasks.js';
+import { workingDaySql } from '../shift/calendar.js';
 
 /** Claims waiting for a reviewer: the manager step, finance review and the high-value step (DF03, DF06). */
 export const IN_REVIEW_STATES = ['MANAGER_PENDING', 'FINANCE_PENDING', 'HIGH_VALUE_PENDING'] as const;
@@ -101,12 +105,32 @@ const financialArrival = (p: SqlParams) =>
      where i.company_id = c.company_id and i.transaction_id = c.transaction_id and i.state = 'ACTIVE')`;
 
 /**
+ * How far ahead the due date is looked for (I-101), in calendar days after the arrival. The short window holds it for any week of
+ * five working days with a few holidays: n working days take about 1.4 n calendar days. Only a sparser calendar (more weekly offs,
+ * a run of holidays) reads the year-long one, which holds it as long as holidays leave the location some 30 working days a year:
+ * every weekly-off pattern keeps a working weekday (0104) and the period is at most 30 days.
+ */
+const DUE_DATE_SHORT_WINDOW = 'rs.expense_decision_due_days * 2 + 14';
+const DUE_DATE_LONG_WINDOW = '366';
+
+/**
+ * The working day that is the n-th after arrived.day (n being the period of reporting setting rs) on the claimant's location
+ * calendar, looked for within `window` calendar days; null when the window holds fewer working days.
+ */
+const nthWorkingDayWithin = (window: string) =>
+  `(select counted.day from (
+      select g.day::date as day, row_number() over (order by g.day) as position
+        from generate_series(arrived.day + 1, arrived.day + ${window}, interval '1 day') as g (day)
+       where ${workingDaySql('g.day', 'c.employee_id', 'c.company_id')}) as counted
+     where counted.position = rs.expense_decision_due_days)`;
+
+/**
  * I-92: the date the claim's final decision falls due: its arrival at the financial step (company-local date) plus the due period of
- * the reporting setting in force on that date, in business days (0245 hrms_add_business_days, Monday to Friday as DF03 counts).
- * A later change of the setting applies to claims arriving from its start. Null when the claim waits at no financial step.
+ * the reporting setting in force on that date, in business days, which I-101 counts on the claimant's location calendar. A later
+ * change of the setting applies to claims arriving from its start. Null when the claim waits at no financial step.
  */
 const decisionDueOn = (p: SqlParams) =>
-  `(select hrms_add_business_days(arrived.day, rs.expense_decision_due_days)
+  `(select coalesce(${nthWorkingDayWithin(DUE_DATE_SHORT_WINDOW)}, ${nthWorkingDayWithin(DUE_DATE_LONG_WINDOW)})
       from (select hrms_business_date(c.company_id, ${financialArrival(p)}) as day) arrived
       join reporting_setting rs on rs.company_id = c.company_id and rs.effective_from <= arrived.day and (rs.effective_to is null or rs.effective_to > arrived.day))`;
 

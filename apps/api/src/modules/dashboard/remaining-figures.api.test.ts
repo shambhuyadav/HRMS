@@ -46,7 +46,7 @@ const figure = async (a: TestActor, code: string): Promise<number | string> => {
   return w.value!;
 };
 const isWeekday = (day: string) => ![0, 6].includes(new Date(`${day}T00:00:00Z`).getUTCDay());
-/** DF03 business days (Monday to Friday), as 0245 hrms_add_business_days counts them. */
+/** DF03 business days (Monday to Friday), as 0245 hrms_add_business_days counts them and a location with no pattern or holiday does (I-101). */
 const addBusinessDays = (day: string, n: number) => {
   let d = day;
   for (let left = n; left > 0; ) {
@@ -301,6 +301,48 @@ describe('Expense Finance Approver "Decision due" under the dated due period (I-
     expect(await figure(approver, 'DECISIONS_DUE')).toBe(1);
     const body = (await dashboardOf(approver)).body;
     for (const marker of MARKERS) expect(body, marker).not.toContain(marker);
+  });
+
+  it('I-101: the business days are the claimant’s location working days: its holiday moves the due date, another location’s does not', async () => {
+    const c = await h.makeCompany();
+    const w = await expenseWorld(c);
+    const approver = await h.actor(c, 'EXPENSE_FINANCE_APPROVER');
+    const dueOf = async (claimId: string) =>
+      ((await h.call(approver, 'GET', '/v1/expense/claim-states?states=FINANCE_PENDING,HIGH_VALUE_PENDING')).json().items as { claimId: string; decisionDueOn: string | null }[]).find(
+        (r) => r.claimId === claimId,
+      )!.decisionDueOn;
+    const holiday = async (locationId: string, holidayDate: string) => {
+      const res = await h.call(w.hr, 'POST', '/v1/holidays', { locationId, holidayDate, name: 'Synthetic holiday' });
+      expect(res.statusCode, res.body).toBe(201);
+    };
+    const elsewhere = (await h.one<{ id: string }>(`insert into location (company_id, code, name, active) values ($1, 'RF_ELSEWHERE', 'RF_ELSEWHERE', true) returning id`, [c.id])).id;
+    const daysBefore = (day: string) => Math.round((Date.parse(w.today) - Date.parse(day)) / 86_400_000);
+    const weekdayBefore = (day: string) => {
+      let d = addDays(day, -1);
+      while (!isWeekday(d)) d = addDays(d, -1);
+      return d;
+    };
+
+    // Arrived a week before the latest weekday up to today: Monday to Friday it would be due on that weekday, but a holiday of the
+    // claimant's location in between moves it to the next weekday, after today. A claim that arrived one weekday earlier is due.
+    const latestWeekday = isWeekday(w.today) ? w.today : weekdayBefore(w.today);
+    const arrival = addDays(latestWeekday, -7);
+    await holiday(c.loc, addBusinessDays(arrival, 1));
+    const late = await w.atFinance(w.eng);
+    expect(await w.arrivedDaysAgo(late, daysBefore(arrival))).toBe(arrival);
+    expect(await dueOf(late)).toBe(addBusinessDays(arrival, 6));
+    expect(await figure(approver, 'DECISIONS_DUE')).toBe(0);
+    const earlier = await w.atFinance(w.eng);
+    expect(await w.arrivedDaysAgo(earlier, daysBefore(weekdayBefore(arrival)))).toBe(weekdayBefore(arrival));
+    expect(await dueOf(earlier)).toBe(latestWeekday);
+    expect(await figure(approver, 'DECISIONS_DUE')).toBe(1);
+
+    // Arriving today (after the checks above, whose dates these holidays would move): the claimant's location closes on the first
+    // weekday after today, another location on the second. Five working days skip only the claimant's holiday: the sixth weekday.
+    await holiday(c.loc, addBusinessDays(w.today, 1));
+    await holiday(elsewhere, addBusinessDays(w.today, 2));
+    const fresh = await w.atFinance(w.eng);
+    expect(await dueOf(fresh)).toBe(addBusinessDays(w.today, 6));
   });
 
   it('an ASSIGNED scope says the figure needs an organisation scope instead of a lasting 0', async () => {

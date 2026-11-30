@@ -207,8 +207,8 @@ export function WeeklyOffPage() {
         </Table>
       )}
       <Hint>
-        Attendance, leave, outdoor duty, holiday work, payroll loss of pay and timesheet utilisation all count on this calendar; a half weekly-off counts as a working day for all of them but attendance. Reminders and
-        hold escalations count business days on Monday to Friday.
+        Attendance, leave, outdoor duty, holiday work, payroll loss of pay and timesheet utilisation all count on this calendar; a half weekly-off counts as a working day for all of them but attendance. Approval
+        reminders, payroll hold escalations and the due date of a final expense decision count their business days on it too, as the working days of the employee concerned.
       </Hint>
     </Section>
   );
