@@ -1,6 +1,6 @@
 # HRMS — project handover (read this first)
 
-Last updated: **27 Nov 2026**. This file lets work carry on from another computer, or in a new Claude Code session, without starting
+Last updated: **1 Dec 2026**. This file lets work carry on from another computer, or in a new Claude Code session, without starting
 over. It holds no passwords, keys or private links; those stay where this file says they are.
 
 > **For Claude Code on a new computer:** read this whole file before doing anything. Then read `deploy/README.md` before any server
@@ -13,13 +13,12 @@ over. It holds no passwords, keys or private links; those stay where this file s
 - An HR management system built to the BRD **v8.2** (8 Oct 2026), the only requirements source:
   `docs/source/HRMS_AI_Developer_Master_Prompt_v8.2.md` (SHA-256 starts `ac183bea8a3bac93`). The owner calls it "BRD Version 3" or
   "(3).md"; the "(3)" is only a download number. Never use the older 6.1 / 7.0 / 7.1 copies.
-- **Live:** https://hrstop.duckdns.org, running **release 24** = commit `e205fe7` ("my 20th commit"), installed 30 Nov 2026
-  (15:30 IST). GitHub `main` (github.com/shambhuyadav/HRMS) is the same commit. Rollback copy on the server: release 23
-  (`175c948`), but release 24 added migrations, so going back means restoring the database backup taken just before it
-  (`/var/backups/hrms/*-20261130T095404Z*`).
+- **Live:** https://hrstop.duckdns.org, running **release 25** = commit `5bf77c0` ("my 22th commit"), installed 1 Dec 2026
+  (about 01:00 IST). GitHub `main` (github.com/shambhuyadav/HRMS) is the same commit. Rollback copy on the server: release 24 (`e205fe7`), but release 25 added migration 0350, so going back means
+  restoring the database backup taken just before it (`/var/backups/hrms/*-20261130T192649Z*`).
 - **Release 24** fixed the 26 code gaps of the 28 Nov BRD test report (decisions I-90, I-93 to I-98 in `docs/03`; migrations
   0320–0345). Report: `docs/test-reports/HRMS_Test_Report_2026-11-30.xlsx`.
-- **Built after release 24, not deployed yet (30 Nov 2026):**
+- **Release 25** (commits `3a00a40` and `5bf77c0`) holds the follow-ups to release 24:
   - the employee's own profile change request now covers the work phone extension (I-100, migration 0350; it replaces the other
     session's draft 0246);
   - payroll hold escalations count business days on the employee's location calendar, so holidays are skipped (I-99);
@@ -30,10 +29,9 @@ over. It holds no passwords, keys or private links; those stay where this file s
 
   Known limit: migration 0336 cannot upgrade a database that already holds arrears cases. No database in use is affected: live
   passed 0336 holding none, and a new database starts empty (docs/08 Run 38).
-
-  Targeted tests pass. The full suites run before the next deploy.
-- **Health on 30 Nov 2026 after release 24:** all services active, `/ready` 200, no API or worker error lines, live web files identical
-  to the build, `verify-sign-in.mjs` 10 of 10.
+- **Health on 1 Dec 2026 after release 25:** all services active, `/ready` 200, no API or worker error lines, live web files identical
+  to the build, duty refresh dry run empty (docs/08 Run 39). Sign-in was not re-checked, since nothing in it changed;
+  `verify-sign-in.mjs` passed 10 of 10 after release 24.
 - **Not production-ready yet.** It runs fine, but the go-live items in section 7 are still open.
 
 ### What's in the code
@@ -43,7 +41,7 @@ over. It holds no passwords, keys or private links; those stay where this file s
 | API (Node.js 22, TypeScript, Fastify) | `apps/api/src` | `main.ts` = production start, `server.ts` = development. One folder per HR area in `modules/` (payroll, leave, attendance, hiring, appraisal, expense, …); `routes.ts` in each = its endpoints |
 | Worker (scheduler, upload scans) | `apps/api/src/worker*` | `hrms-worker.service` on the server |
 | Web app (React 18, Vite, Tailwind 4, shadcn/ui) | `apps/web/src` | `pages/` = screens, `api.ts` = calls to the API. Red HRMS brand kept |
-| Database (PostgreSQL 16) | `db/migrations` | 187 migration files (numbered up to 0350, no drafts; 186 applied on live, 0350 not yet deployed), applied in order, checksummed once applied (never edit an applied one) |
+| Database (PostgreSQL 16) | `db/migrations` | 187 migration files (numbered up to 0350, no drafts; all applied on live), applied in order, checksummed once applied (never edit an applied one) |
 | Deployment | `deploy/` | scripts, nginx, systemd units, Keycloak theme and realm. **`deploy/README.md` is the server manual** |
 | Planning and evidence | `docs/` | `00_README.md` index; `10_owner_decisions.md` = what's still open for the owner; `08_verification_log.md` |
 
@@ -51,9 +49,10 @@ over. It holds no passwords, keys or private links; those stay where this file s
 
 ### Test counts at the last full runs
 
-- API and database: 331 files, 3,779 passed, plus 1 known skip (30 Nov, release 24). About 100 minutes on 4 workers.
-- Web: 1,518 of 1,518 in 88 files (30 Nov, release 24).
-- In a browser (local copy, synthetic data): 18 of 18 workflow steps and 1,008 screens of 7 roles with no errors (30 Nov).
+- API and database: 332 files, 3,788 passed, plus 1 known skip (30 Nov, release 25; `load/smoke.test.ts` run on its own). About
+  100 minutes on 4 workers, 115 on 3.
+- Web: 1,522 of 1,522 in 88 files (30 Nov, release 25).
+- In a browser (local copy, synthetic data): 18 of 18 workflow steps and 1,008 screens of 7 roles with no errors (30 Nov, release 24).
 - Type check and lint are clean.
 
 ---
@@ -141,6 +140,7 @@ H="SHA256:iBOHtAN/noGmtnuD8ZsuBbPuY96CMcCP5LAwnsEy5MM"
 | 22 | 23 Nov | `64fec6d` | bug fixes: user-account screens get a longer time limit (Keycloak is slow), no false error logs after a timeout; virus-signature update moved to the night |
 | 23 | 23 Nov | `175c948` | API waits up to 10 minutes for sign-in after a restart; off-server backup script (waiting for setup) |
 | 24 | 30 Nov | `e205fe7` | the 26 code gaps of the 28 Nov BRD test report fixed (reminder timing, dated fallback reviewers, tax input approval and adjustments, Form 16 Part B, increment cycle group rules, arrears for corrections, expense history and receipt freeze, attendance for a date, late punches, biometric preview, payroll JV and statutory screens; I-90, I-93–I-98; migrations 0320–0345). Password recovery (FR-001) and Brevo email had been switched on live on 29 Nov |
+| 25 | 1 Dec | `5bf77c0` | follow-ups to release 24: work phone extension in the profile change request (I-100, migration 0350), payroll hold escalations and expense decision due dates on the location calendar (I-99, I-101), two more pre-go-live check rules (0336, 0345) |
 
 Each release was checked before and after installing: tests, then on the server the services, `/ready`, the public pages, error log
 lines, and the live web files compared with the build file by file.
@@ -235,7 +235,7 @@ console.log(`${same} same, ${differ} different, of ${files.length}`);
 
 ## 6. Next step waiting on the owner: off-server backups
 
-The code is live (release 24). The nightly backup sends an encrypted copy off the server once the setup file exists. Until then,
+The code is live (release 25). The nightly backup sends an encrypted copy off the server once the setup file exists. Until then,
 backups stay only on the server's own disk.
 
 **Owner, in the Oracle Cloud console:**
@@ -265,7 +265,7 @@ Full steps are in `deploy/README.md` "Backups".
 |---|---|
 | Off-server backups | code ready; waiting for the bucket and link file (section 6) |
 | Bigger server | 1 GB is slow (Keycloak about 7 minutes to start, scanner swapped out). README asks for 4 GB or more |
-| Email (SMTP) | **On since 29 Nov 2026, test addresses only** (Brevo `smtp-relay.brevo.com:587`, login and key in `D:\Oracle server\brevo-smtp-key.txt`, key on the server in `/etc/hrms/smtp-password`; server IP 92.4.83.167 approved in Brevo). Brevo accepts every message but none has arrived yet: the sender must be verified in Brevo (Senders) or its domain authenticated. Then remove `EMAIL_TEST_RECIPIENTS` to open email to everyone, and publish email rules (two administrators). Replace the SMTP key that was pasted in chat |
+| Email (SMTP) | **On since 29 Nov 2026, test addresses only** (Brevo `smtp-relay.brevo.com:587`, login and key in `D:\Oracle server\brevo-smtp-key.txt`, key on the server in `/etc/hrms/smtp-password`; server IP 92.4.83.167 approved in Brevo). Brevo accepts every message but none has arrived yet. The sender is verified in Brevo (owner, 30 Nov), so the next check is Brevo's Transactional logs (delivered, bounced or blocked) and the recipient's spam folder; a sender on the owner's own authenticated domain is the lasting fix if Gmail refuses a gmail.com sender sent through Brevo. Once a test arrives, remove `EMAIL_TEST_RECIPIENTS` to open email to everyone, and publish email rules (two administrators). Replace the SMTP key that was pasted in chat |
 | Password recovery (FR-001) | **On since 29 Nov 2026**: "Forgot Password?" emails a link through the same Brevo account; the reset asks for the authenticator code before a new password. `deploy/scripts/verify-password-reset.mjs` passed on live (15 checks). Reset emails arrive once Brevo delivers |
 | Statutory packs (tax, PF, ESIC, PT, Form 16) | drafts built and **switched off**; a CA must check each against the law, then a second person activates it |
 | Test accounts and dummy data | owner chose to clear them **just before go-live**, with a backup first. The records can't be deleted (audit), only deactivated |
