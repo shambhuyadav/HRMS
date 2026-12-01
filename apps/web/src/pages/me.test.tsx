@@ -5,11 +5,14 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MyAttendancePage, MyProfilePage } from './me';
 
-const session = vi.hoisted(() => ({ permissions: [] as string[] }));
+const session = vi.hoisted(() => ({ permissions: [] as string[], scopeKind: 'OWN', roleSwitches: 0 }));
 vi.mock('../session', () => ({
   useSession: () => ({
-    me: { accountKey: 'syn.emp', companyName: 'Synthetic Co', roleCode: 'EMPLOYEE', roleName: 'Employee', scopeKind: 'OWN', employeeId: 'emp-1', displayName: 'Synthetic Person' },
+    me: { accountKey: 'syn.emp', companyName: 'Synthetic Co', roleCode: 'EMPLOYEE', roleName: 'Employee', scopeKind: session.scopeKind, employeeId: 'emp-1', displayName: 'Synthetic Person' },
     can: (p: string) => session.permissions.includes(p),
+    switchRole: () => {
+      session.roleSwitches += 1;
+    },
   }),
 }));
 
@@ -33,6 +36,43 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   session.permissions = [];
+  session.scopeKind = 'OWN';
+  session.roleSwitches = 0;
+});
+
+describe('own-record pages in a role that leaves the own record out (as the Leave page, web-9)', () => {
+  // A manager working in the Reporting Manager role (team scope) who opens these pages by their address: the 1 Dec 2026 browser
+  // check found "Resource not found" there. They now say where the own record is, and ask the server nothing.
+  it('My profile in a team-scope role asks for nothing and offers the way to the Employee role', async () => {
+    session.permissions = ['profile_change.read.operational', 'mobile_link.read.operational'];
+    session.scopeKind = 'TEAM';
+    const calls = mockApi({});
+    renderPage(<MyProfilePage />);
+    expect(await screen.findByText(/Your own record is not in this role’s scope/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Switch role' }));
+    expect(session.roleSwitches).toBe(1);
+    expect(calls.some((c) => c.url.startsWith('/v1/employees/emp-1'))).toBe(false);
+    expect(screen.queryByText(/not found/i)).toBeNull();
+  });
+
+  it('My attendance in a team-scope role asks for nothing and offers the way to the Employee role', async () => {
+    session.permissions = ['attendance.read.operational'];
+    session.scopeKind = 'TEAM';
+    const calls = mockApi({});
+    renderPage(<MyAttendancePage />);
+    expect(await screen.findByText(/Your own attendance is not in this role’s scope/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Switch role' })).toBeTruthy();
+    expect(calls.some((c) => c.url.startsWith('/v1/employees/emp-1'))).toBe(false);
+  });
+
+  it('a company-scope role whose answer leaves the own record out says the same, not "Not found"', async () => {
+    session.scopeKind = 'COMPANY';
+    const calls = mockApi({}); // every own-record call answers 404 NOT_FOUND
+    renderPage(<MyProfilePage />);
+    await waitFor(() => expect(calls.some((c) => c.url === '/v1/employees/emp-1')).toBe(true));
+    expect(await screen.findByText(/Your own record is not in this role’s scope/)).toBeTruthy();
+    expect(screen.queryByText(/not found/i)).toBeNull();
+  });
 });
 
 describe('My record (FR-059)', () => {

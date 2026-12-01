@@ -14,7 +14,7 @@ import { placeFact, type ProfileFact, ProfileHeader, profileSubtitle } from '../
 import { type BarSection, SectionBar } from '../section-bar';
 import { useSession } from '../session';
 import { Empty, ErrorNote, Section, StateBadge } from '../ui';
-import { canRaiseAgain, followedRequests, RaiseAgainNote, RaisedAgainHint } from './requests';
+import { canRaiseAgain, followedRequests, OwnRecordElsewhere, ownRecordInScope, ownRecordNotFound, RaiseAgainNote, RaisedAgainHint } from './requests';
 
 // ---------------------------------------------------------------------------------------------------------
 // Employee portal (FR-059): own record, reviewed change requests, attendance corrections and app links.
@@ -81,15 +81,17 @@ export function MyProfilePage() {
   const { me, can } = useSession();
   const qc = useQueryClient();
   const employeeId = me?.employeeId;
-  const record = useQuery({ queryKey: ['me-record', employeeId], enabled: !!employeeId, queryFn: () => api<OwnRecord>(`/v1/employees/${employeeId}`) });
+  // As on the Leave page: a team or assigned scope leaves the own record out, so nothing of it is asked for there.
+  const own = !!employeeId && ownRecordInScope(me?.scopeKind);
+  const record = useQuery({ queryKey: ['me-record', employeeId], enabled: own, queryFn: () => api<OwnRecord>(`/v1/employees/${employeeId}`) });
   const changes = useQuery({
     queryKey: ['me-profile-changes', employeeId],
-    enabled: !!employeeId && can('profile_change.read.operational'),
+    enabled: own && can('profile_change.read.operational'),
     queryFn: () => api<{ items: ProfileChange[] }>(`/v1/employees/${employeeId}/profile-changes`),
   });
   const links = useQuery({
     queryKey: ['me-links', employeeId],
-    enabled: !!employeeId && can('mobile_link.read.operational'),
+    enabled: own && can('mobile_link.read.operational'),
     queryFn: () => api<{ items: Link[] }>(`/v1/employees/${employeeId}/mobile-links`),
   });
   const [form, setForm] = useState({ displayName: '', workEmail: '' });
@@ -142,6 +144,9 @@ export function MyProfilePage() {
   });
 
   if (!employeeId) return <Empty>No employee record is linked to this account.</Empty>;
+  if (!own || ownRecordNotFound(record.error)) {
+    return <OwnRecordElsewhere title="My record" notice="Your own record is not in this role’s scope." then="to see it or ask for a change" />;
+  }
   const r = record.data;
   // The bar names the sections shown, under the same duties and answers that show them.
   const sections: BarSection[] = [
@@ -398,14 +403,16 @@ export function MyAttendancePage() {
   const [range, setRange] = useState({ from: shiftDate(-14), to: shiftDate(0) });
   const [open, setOpen] = useState<string | null>(null);
   const [raisingAgain, setRaisingAgain] = useState<string | null>(null);
+  // As on the Leave page: a team or assigned scope leaves the own record out, so nothing of it is asked for there.
+  const own = !!employeeId && ownRecordInScope(me?.scopeKind);
   const days = useQuery({
     queryKey: ['me-attendance', employeeId, range],
-    enabled: !!employeeId,
+    enabled: own,
     queryFn: () => api<{ items: Day[] }>(`/v1/employees/${employeeId}/attendance?from=${range.from}&to=${range.to}`),
   });
   const corrections = useQuery({
     queryKey: ['me-corrections', employeeId],
-    enabled: !!employeeId,
+    enabled: own,
     queryFn: () => api<{ items: Correction[] }>(`/v1/employees/${employeeId}/attendance-corrections`),
   });
   const withdraw = useMutation({
@@ -415,6 +422,9 @@ export function MyAttendancePage() {
   const pendingFor = new Set((corrections.data?.items ?? []).filter((c) => c.state === 'SUBMITTED').map((c) => c.workDate));
 
   if (!employeeId) return <Empty>No employee record is linked to this account.</Empty>;
+  if (!own || ownRecordNotFound(days.error) || ownRecordNotFound(corrections.error)) {
+    return <OwnRecordElsewhere title="My attendance" notice="Your own attendance is not in this role’s scope." then="to see it or request a correction" />;
+  }
   return (
     <>
       <Section title="My attendance">

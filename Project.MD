@@ -13,9 +13,12 @@ over. It holds no passwords, keys or private links; those stay where this file s
 - An HR management system built to the BRD **v8.2** (8 Oct 2026), the only requirements source:
   `docs/source/HRMS_AI_Developer_Master_Prompt_v8.2.md` (SHA-256 starts `ac183bea8a3bac93`). The owner calls it "BRD Version 3" or
   "(3).md"; the "(3)" is only a download number. Never use the older 6.1 / 7.0 / 7.1 copies.
-- **Live:** https://hrstop.duckdns.org, running **release 25** = commit `5bf77c0` ("my 22th commit"), installed 1 Dec 2026
-  (about 01:00 IST). GitHub `main` (github.com/shambhuyadav/HRMS) is the same commit. Rollback copy on the server: release 24 (`e205fe7`), but release 25 added migration 0350, so going back means
-  restoring the database backup taken just before it (`/var/backups/hrms/*-20261130T192649Z*`).
+- **Live:** https://hrstop.duckdns.org, running **release 26**, installed 2 Dec 2026 (about 01:25 IST), on the owner's instruction
+  ("after test complete … deploy to server"). It was packaged from the working tree on top of commit `269e8e0` ("my 23th
+  commit") with uncommitted changes (tree `b0aad6bacf15`), as release 18 was: **commit the working tree** so GitHub matches it.
+  Rollback copy on the server: release 25 (`5bf77c0`), but release 26 added migration 0355, so going back means restoring the
+  database backup taken just before it (`/var/backups/hrms/*-20261201T194825Z*`) and putting back the earlier nginx snippet
+  (`/root/hrms-site.conf.before-r26`).
 - **Release 24** fixed the 26 code gaps of the 28 Nov BRD test report (decisions I-90, I-93 to I-98 in `docs/03`; migrations
   0320–0345). Report: `docs/test-reports/HRMS_Test_Report_2026-11-30.xlsx`.
 - **Release 25** (commits `3a00a40` and `5bf77c0`) holds the follow-ups to release 24:
@@ -29,9 +32,24 @@ over. It holds no passwords, keys or private links; those stay where this file s
 
   Known limit: migration 0336 cannot upgrade a database that already holds arrears cases. No database in use is affected: live
   passed 0336 holding none, and a new database starts empty (docs/08 Run 38).
-- **Health on 1 Dec 2026 after release 25:** all services active, `/ready` 200, no API or worker error lines, live web files identical
-  to the build, duty refresh dry run empty (docs/08 Run 39). Sign-in was not re-checked, since nothing in it changed;
-  `verify-sign-in.mjs` passed 10 of 10 after release 24.
+- **Release 26** (2 Dec 2026) holds:
+  - My profile, My attendance and Expenses, opened in a role that leaves the person's own record out (a manager's team scope), say
+    where the own record is and offer Switch role, as the Leave page does, instead of "Resource not found" (docs/08 Run 40);
+  - the owner's enhancement tracker of 1 Dec 2026 (28 items), checked against the code (docs/03 I-102, docs/08 Run 41): the local
+    database port and health check, the runtime packages (`pg`, `tsx`), a production check refusing an example or development
+    session secret, the README (its "Not deployed anywhere" was stale) with the security controls already in place, and
+    `docs/module-authoring.md` (8 items); 8 were already handled in the code, 3 were not taken as written (I-102 says why), and 9
+    are the owner's, mostly those in section 7;
+  - the worker health check (owner's choice; docs/03 I-103): the worker notes each tick in `worker_heartbeat` (migration 0355), and
+    `GET /health/worker` answers 503 when no worker has ticked for 5 minutes or an upload has waited over an hour for its malware
+    scan. nginx forwards that path: only `hrms-site.conf` changed in `deploy/`, so the deploy installed that one snippet, as
+    `setup-server.sh` does (`nginx -t`, then reload), instead of re-running the whole setup;
+  - two tests fixed that had hard-coded November 2026 as the current month for a loan instalment and failed once December came
+    (docs/08 Run 43).
+- **Health on 2 Dec 2026 after release 26:** all services active, `/ready` 200, `/health/worker` 200 on the server and the public
+  address (worker seen seconds before), migration 0355 applied (188 in all), no API or worker error lines, live web files identical
+  to the build that passed the browser check, duty refresh dry run empty (docs/08 Run 43). Sign-in was not re-checked, since
+  nothing in it changed; `verify-sign-in.mjs` passed 10 of 10 after release 24.
 - **Not production-ready yet.** It runs fine, but the go-live items in section 7 are still open.
 
 ### What's in the code
@@ -41,7 +59,7 @@ over. It holds no passwords, keys or private links; those stay where this file s
 | API (Node.js 22, TypeScript, Fastify) | `apps/api/src` | `main.ts` = production start, `server.ts` = development. One folder per HR area in `modules/` (payroll, leave, attendance, hiring, appraisal, expense, …); `routes.ts` in each = its endpoints |
 | Worker (scheduler, upload scans) | `apps/api/src/worker*` | `hrms-worker.service` on the server |
 | Web app (React 18, Vite, Tailwind 4, shadcn/ui) | `apps/web/src` | `pages/` = screens, `api.ts` = calls to the API. Red HRMS brand kept |
-| Database (PostgreSQL 16) | `db/migrations` | 187 migration files (numbered up to 0350, no drafts; all applied on live), applied in order, checksummed once applied (never edit an applied one) |
+| Database (PostgreSQL 16) | `db/migrations` | 188 migration files (numbered up to 0355, no drafts; all applied on live), applied in order, checksummed once applied (never edit an applied one) |
 | Deployment | `deploy/` | scripts, nginx, systemd units, Keycloak theme and realm. **`deploy/README.md` is the server manual** |
 | Planning and evidence | `docs/` | `00_README.md` index; `10_owner_decisions.md` = what's still open for the owner; `08_verification_log.md` |
 
@@ -49,11 +67,12 @@ over. It holds no passwords, keys or private links; those stay where this file s
 
 ### Test counts at the last full runs
 
-- API and database: 332 files, 3,788 passed, plus 1 known skip (30 Nov, release 25; `load/smoke.test.ts` run on its own). About
-  100 minutes on 4 workers, 115 on 3.
-- Web: 1,522 of 1,522 in 88 files (30 Nov, release 25).
-- In a browser (local copy, synthetic data): 18 of 18 workflow steps and 1,008 screens of 7 roles with no errors (30 Nov, release 24).
-- Type check and lint are clean.
+- API, database and load smoke (`npx vitest run apps/api db load`): 333 files, 3,796 passed, plus 1 known skip (2 Dec, release 26;
+  the two date-dependent loan tests failed in the run and passed after their fix). About 60 minutes on 3 workers with 3 GB free.
+- Web: 1,526 of 1,526 in 88 files (1 Dec, release 26).
+- In a browser (local copy of the release 26 package, synthetic data, real worker): 18 of 18 workflow steps and 1,008 screens of 7
+  roles with no errors; every screen compared with release 25's run, and only the three intended ones changed (2 Dec).
+- Type check and lint are clean. The production entry points start from a runtime-only install (`npm ci --omit=dev`).
 
 ---
 
@@ -141,6 +160,7 @@ H="SHA256:iBOHtAN/noGmtnuD8ZsuBbPuY96CMcCP5LAwnsEy5MM"
 | 23 | 23 Nov | `175c948` | API waits up to 10 minutes for sign-in after a restart; off-server backup script (waiting for setup) |
 | 24 | 30 Nov | `e205fe7` | the 26 code gaps of the 28 Nov BRD test report fixed (reminder timing, dated fallback reviewers, tax input approval and adjustments, Form 16 Part B, increment cycle group rules, arrears for corrections, expense history and receipt freeze, attendance for a date, late punches, biometric preview, payroll JV and statutory screens; I-90, I-93–I-98; migrations 0320–0345). Password recovery (FR-001) and Brevo email had been switched on live on 29 Nov |
 | 25 | 1 Dec | `5bf77c0` | follow-ups to release 24: work phone extension in the profile change request (I-100, migration 0350), payroll hold escalations and expense decision due dates on the location calendar (I-99, I-101), two more pre-go-live check rules (0336, 0345) |
+| 26 | 2 Dec | `269e8e0` + working tree (tree `b0aad6bacf15`) | the enhancement tracker's fixes (I-102), the worker health check `/health/worker` (I-103, migration 0355, nginx snippet), Switch role instead of "Resource not found" on own-record pages, two date-dependent tests fixed |
 
 Each release was checked before and after installing: tests, then on the server the services, `/ready`, the public pages, error log
 lines, and the live web files compared with the build file by file.
@@ -235,7 +255,7 @@ console.log(`${same} same, ${differ} different, of ${files.length}`);
 
 ## 6. Next step waiting on the owner: off-server backups
 
-The code is live (release 25). The nightly backup sends an encrypted copy off the server once the setup file exists. Until then,
+The code is live (release 26). The nightly backup sends an encrypted copy off the server once the setup file exists. Until then,
 backups stay only on the server's own disk.
 
 **Owner, in the Oracle Cloud console:**
@@ -270,7 +290,7 @@ Full steps are in `deploy/README.md` "Backups".
 | Statutory packs (tax, PF, ESIC, PT, Form 16) | drafts built and **switched off**; a CA must check each against the law, then a second person activates it |
 | Test accounts and dummy data | owner chose to clear them **just before go-live**, with a backup first. The records can't be deleted (audit), only deactivated |
 | Own domain | currently a free duckdns.org name |
-| Downtime alerts | none yet; an outside monitor on `https://hrstop.duckdns.org/health` |
+| Downtime alerts | none yet; an outside monitor on `https://hrstop.duckdns.org/health` and `https://hrstop.duckdns.org/health/worker` (live since release 26: worker stopped or malware scans late; deploy/README.md "Operations") |
 | User acceptance testing and a security review | not done |
 | Outside inputs | bank file format (FR-102), tax rule pack and Form 16 template, PT slabs and TDS challan, biometric export format: `docs/10_owner_decisions.md` section D |
 

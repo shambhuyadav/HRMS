@@ -287,10 +287,11 @@ describe.runIf(isModuleActive('lifecycle') && isModuleActive('payroll-adjustment
     await opening(id, 'ANNUAL', '18.5');
     await opening(id, 'CASUAL', '4');
     await approvedLeave(h, A, id, 'UNPAID', '2026-10-07', '2026-10-07', '1');
-    // A disbursed loan of 6,000 recovered on FC_LOAN.
+    // A disbursed loan of 6,000 recovered on FC_LOAN, due this month (instalments fall due from the current month on, so a fixed
+    // month would fail once it has passed).
     const loan = await ok<{ id: string; version: number }>(await h.call(lMaker, 'POST', `/v1/payroll-outputs/employees/${id}/loans`, { loanKind: 'LOAN', currencyCode: 'INR', principal: '6000.00', purpose: 'Synthetic household loan' }), 201);
     const loanView = async () => ok<{ version: number; state: string; outstanding: string }>(await h.call(lDecider, 'GET', `/v1/payroll-outputs/loans/${loan.id}`));
-    await ok(await h.call(lDecider, 'POST', `/v1/payroll-outputs/loans/${loan.id}/decision`, { decision: 'APPROVE', recoveryComponentCode: 'FC_LOAN', installments: [{ dueMonth: '2026-12', amount: '6000.00' }], expectedVersion: (await loanView()).version }));
+    await ok(await h.call(lDecider, 'POST', `/v1/payroll-outputs/loans/${loan.id}/decision`, { decision: 'APPROVE', recoveryComponentCode: 'FC_LOAN', installments: [{ dueMonth: today.slice(0, 7), amount: '6000.00' }], expectedVersion: (await loanView()).version }));
     await ok(
       await h.call(lDisburser, 'POST', `/v1/payroll-outputs/loans/${loan.id}/disbursement`, {
         disbursementDate: today,

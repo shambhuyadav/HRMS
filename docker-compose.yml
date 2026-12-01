@@ -1,5 +1,8 @@
 # Local development database only. Synthetic data only. Set DEV_DB_PASSWORD to a password of your own, in your shell or in a local .env
 # (git-ignored); nothing here holds one.
+# For this computer alone: the port is published on the loopback address, so no other machine on the network can reach the database,
+# and the connection is not encrypted. Never point a shared environment at this setup; a shared one needs its own server with TLS
+# (sslmode=require in DATABASE_URL). Production runs its own PostgreSQL (deploy/README.md).
 services:
   postgres:
     image: postgres:16
@@ -8,7 +11,14 @@ services:
       POSTGRES_USER: hrms
       POSTGRES_PASSWORD: ${DEV_DB_PASSWORD:?Set DEV_DB_PASSWORD to a local password of your own (see .env.example)}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
+    # Ready once the server accepts connections to the database, so `docker compose up --wait` (and anything started after it) never
+    # meets a database that is still starting.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hrms -d hrms_dev"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     volumes:
       - hrms_pg:/var/lib/postgresql/data
 volumes:

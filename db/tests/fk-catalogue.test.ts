@@ -18,6 +18,7 @@ const GLOBAL_TABLES: Record<string, string> = {
   user_external_identity: 'links a global user_account to its sign-in provider identity (ADR-06; 0244)',
   currency: 'ISO 4217 reference shared by every company (0145)',
   schema_migration: 'migration bookkeeping',
+  worker_heartbeat: 'when the worker on each host last ticked (0355); a host name and a time, no company data',
   transaction_kind: 'the shared transaction catalogue (0002)',
   transaction_state: 'the shared transaction catalogue (0002)',
   transaction_transition: 'the shared transaction catalogue (0002)',

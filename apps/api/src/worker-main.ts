@@ -11,6 +11,7 @@ import { emailChannelFromEnv } from './mail/config.js';
 import { assertFieldKeysConfigured } from './security/field-crypto.js';
 import { clamavScannerFromEnv } from './storage/clamav.js';
 import { localFileStore } from './storage/files.js';
+import { recordWorkerHeartbeat } from './worker/heartbeat.js';
 import { runScheduledJobs } from './worker/scheduler.js';
 
 if (process.env.NODE_ENV !== 'production') throw new Error('worker-main.ts is the production entry point: run it with NODE_ENV=production (worker.ts is the development one)');
@@ -30,6 +31,9 @@ const scanner = clamavScannerFromEnv();
 const email = emailChannelFromEnv();
 console.log(JSON.stringify({ at: new Date().toISOString(), emailChannel: email.state === 'ON' ? `on: ${email.summary}` : 'off: SMTP_HOST is not set, nothing is sent' }));
 const tick = async () => {
+  // Noted first, so a long or failing tick still shows the worker is running (GET /health/worker; worker/heartbeat.ts). A heartbeat
+  // that cannot be written never holds back the tick.
+  await recordWorkerHeartbeat(db).catch((err: Error) => console.error('worker heartbeat not recorded', err.message));
   try {
     const result = await runScheduledJobs({ db, providers: new Map(), systemUserId: SYSTEM_ACTOR_ID, files, scanner, email });
     const emailed = result.emails.sent + result.emails.retrying + result.emails.failed + result.emails.suppressed;

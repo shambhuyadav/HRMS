@@ -29,6 +29,10 @@
     "lint:fix": "eslint apps db deploy scripts --fix",
     "docs:errors": "node scripts/api-error-codes.mjs"
   },
+  "dependencies": {
+    "pg": "^8.13.1",
+    "tsx": "^4.19.2"
+  },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^22.10.0",
@@ -37,8 +41,6 @@
     "eslint": "^10.14.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "globals": "^17.14.0",
-    "pg": "^8.13.1",
-    "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.72.2",
     "vitest": "^2.1.8"

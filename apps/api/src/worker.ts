@@ -5,6 +5,7 @@ import { createPool } from './db/pool.js';
 import { emailChannelFromEnv } from './mail/config.js';
 import { localFileStore } from './storage/files.js';
 import { developmentScanner } from './storage/scan.js';
+import { recordWorkerHeartbeat } from './worker/heartbeat.js';
 import { runScheduledJobs } from './worker/scheduler.js';
 
 if (process.env.NODE_ENV === 'production') throw new Error('worker.ts is the development entry point');
@@ -18,6 +19,8 @@ const scanner = developmentScanner();
 // FR-085 email: off unless SMTP_HOST is set (for development, a local capture server such as Mailpit with SMTP_SECURITY=none).
 const email = emailChannelFromEnv();
 const tick = async () => {
+  // As in production (worker-main.ts): noted first, for GET /health/worker; a heartbeat that cannot be written never holds back the tick.
+  await recordWorkerHeartbeat(db).catch((err: Error) => console.error('worker heartbeat not recorded', err.message));
   try {
     const result = await runScheduledJobs({ db, providers: new Map(), systemUserId: SYSTEM_ACTOR_ID, files, scanner, email });
     if (result.ran.length || result.dispatched || result.reports || result.bulkChunks || result.scans?.scanned || result.scans?.failed) console.log(JSON.stringify({ at: new Date().toISOString(), ...result }));

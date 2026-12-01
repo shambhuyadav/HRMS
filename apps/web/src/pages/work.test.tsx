@@ -452,6 +452,16 @@ describe('own leave records and the role scope (web-9)', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
+  it('Expenses in a team-scope role makes no own-record calls and says where own claims are (1 Dec 2026 browser check)', async () => {
+    session.scopeKind = 'TEAM';
+    const calls = mockApi({});
+    renderPage(<ExpensesPage />);
+    expect(await screen.findByText(/Your own expense claims are not in this role’s scope/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Switch role' })).toBeTruthy();
+    expect(calls.some((c) => c.url.startsWith('/v1/employees/emp-1/'))).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('a company-scope role whose filters leave out the own record says so instead of showing errors', async () => {
     session.permissions = ['leave.read.operational', 'leave.submit.operational'];
     session.scopeKind = 'COMPANY';

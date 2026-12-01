@@ -53,6 +53,7 @@ import { assertFieldKeysConfigured } from './security/field-crypto.js';
 import { type FileStore, memoryFileStore } from './storage/files.js';
 import { developmentScanner, type ScanProvider, scanInWorker } from './storage/scan.js';
 import { scanFailureRoutes } from './storage/scan-failures.js';
+import { registerWorkerHealth, type WorkerHealthSettings } from './worker/heartbeat.js';
 
 export interface AppDependencies {
   db: Database;
@@ -96,6 +97,8 @@ export interface AppDependencies {
    * Without either the endpoint is not registered.
    */
   metricsToken?: string;
+  /** The limits of GET /health/worker (worker/heartbeat.ts); else WORKER_SILENT_AFTER_MS and SCAN_WAIT_ALERT_MS, else the defaults. */
+  workerHealth?: WorkerHealthSettings;
 }
 
 /** An inbound request id is kept only when it is a plain token (it ends up in logs and response headers). */
@@ -144,6 +147,9 @@ export function buildApp(deps: AppDependencies): FastifyInstance {
       return { status: 'unavailable' };
     }
   });
+
+  // Whether the worker is running and scans are getting through, for an outside uptime monitor (worker/heartbeat.ts; 0355).
+  registerWorkerHealth(app, deps.db, deps.workerHealth);
 
   // Sign-out revokes the server-side session; the token stops working on the next request (DF10).
   app.post('/v1/me/logout', { config: { assignmentOptional: true } }, async (request) => {

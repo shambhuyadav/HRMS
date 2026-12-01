@@ -42,6 +42,14 @@ const DISBURSE: PermissionKey[] = [L('read'), L('disburse')];
 const MAKER: PermissionKey[] = [L('read'), L('request'), L('decide')];
 const RECOVER: PermissionKey[] = [L('read'), L('recover')];
 
+/** The month `n` months after `month` ("YYYY-MM"; n may be negative). */
+const monthAfter = (month: string, n: number) => {
+  const [year, m] = month.split('-').map(Number);
+  return new Date(Date.UTC(year!, m! - 1 + n, 1)).toISOString().slice(0, 7);
+};
+/** The first year of the test calendar: the recovery tests below use fixed months of 2026 (March to July). */
+const FIRST_CALENDAR_YEAR = 2026;
+
 interface Loan {
   id: string;
   state: string;
@@ -72,6 +80,11 @@ describe.runIf(isModuleActive('payroll-outputs'))('loans and advances (FR-034, T
   let uploader: TestActor;
   let verifier: TestActor;
   let periods: Record<string, string>;
+  // A loan's instalments fall due from the company's current month on (INVALID_DUE_MONTH otherwise), so a schedule is worked out from
+  // the day the test runs. Written as "2026-11" and "2026-12", it began to fail when December 2026 came (2 Dec 2026).
+  let lastMonth: string;
+  let thisMonth: string;
+  let nextMonth: string;
 
   const department = async (code: string) => (await h.one<{ id: string }>(`insert into department (company_id, code, name, active) values ($1, $2, $2, true) returning id`, [A.id, code])).id;
   const loanOf = async (a: TestActor, id: string) => ok<Loan>(await h.call(a, 'GET', `/v1/payroll-outputs/loans/${id}`));
@@ -157,7 +170,11 @@ describe.runIf(isModuleActive('payroll-outputs'))('loans and advances (FR-034, T
     await reviewers(h, hr, 'payroll_input_batch', [inputApprover]);
     await head(h, configA, configB, { code: 'LN_BASIC', headType: 'EARNING', basis: 'FIXED', sequence: 1 });
     await head(h, configA, configB, { code: 'LN_RECOVERY', headType: 'DEDUCTION', basis: 'INPUT', sequence: 2 });
-    periods = (await calendar(h, configA, configB, months(2026))).periods;
+    const now = (await today(h, A)).slice(0, 7);
+    [lastMonth, thisMonth, nextMonth] = [-1, 0, 1].map((n) => monthAfter(now, n)) as [string, string, string];
+    // Every month from 2026 through next month's year, with no gap.
+    const years = Array.from({ length: Number(nextMonth.slice(0, 4)) - FIRST_CALENDAR_YEAR + 1 }, (_, i) => FIRST_CALENDAR_YEAR + i);
+    periods = (await calendar(h, configA, configB, years.flatMap((y) => months(y)))).periods;
   });
 
   afterAll(async () => {
@@ -194,16 +211,16 @@ describe.runIf(isModuleActive('payroll-outputs'))('loans and advances (FR-034, T
 
     // Terms: an input-valued deduction head, instalments from the current month on, recovering exactly the principal.
     const sched = [
-      { dueMonth: '2026-11', amount: '3000.00' },
-      { dueMonth: '2026-12', amount: '3000.00' },
+      { dueMonth: thisMonth, amount: '3000.00' },
+      { dueMonth: nextMonth, amount: '3000.00' },
     ];
     expect((await decide(decider, req.id, { decision: 'APPROVE', recoveryComponentCode: 'LN_BASIC', installments: sched })).json().error).toBe('RECOVERY_HEAD_REQUIRED');
     expect((await decide(decider, req.id, { decision: 'APPROVE', recoveryComponentCode: 'LN_RECOVERY', installments: [sched[0]] })).json().error).toBe('SCHEDULE_NOT_BALANCED');
-    expect((await decide(decider, req.id, { decision: 'APPROVE', recoveryComponentCode: 'LN_RECOVERY', installments: [{ dueMonth: '2026-01', amount: '3000.00' }, sched[1]] })).json().error).toBe(
+    expect((await decide(decider, req.id, { decision: 'APPROVE', recoveryComponentCode: 'LN_RECOVERY', installments: [{ dueMonth: lastMonth, amount: '3000.00' }, sched[1]] })).json().error).toBe(
       'INVALID_DUE_MONTH',
     );
     const approved = await ok<Loan>(await decide(decider, req.id, { decision: 'APPROVE', recoveryComponentCode: 'LN_RECOVERY', installments: sched }));
-    expect(approved).toMatchObject({ state: 'APPROVED', installments: [{ sequence: 1, dueMonth: '2026-11', amount: '3000.0000' }, { sequence: 2, dueMonth: '2026-12', amount: '3000.0000' }] });
+    expect(approved).toMatchObject({ state: 'APPROVED', installments: [{ sequence: 1, dueMonth: thisMonth, amount: '3000.0000' }, { sequence: 2, dueMonth: nextMonth, amount: '3000.0000' }] });
     expect((await decide(decider, req.id, { decision: 'REJECT', reason: 'x' })).json().error).toBe('INVALID_STATE');
     // No schedule edits: the instalments and decision are fixed in the database.
     await expect(h.db.query(`update payroll_loan_installment set amount = 1 where loan_id = $1`, [req.id])).rejects.toThrow();
@@ -213,7 +230,7 @@ describe.runIf(isModuleActive('payroll-outputs'))('loans and advances (FR-034, T
     // An Admin-entered request: its maker never decides it; one live loan per recovery head; a rejection needs a reason.
     const adv = await ok<{ id: string }>(await h.call(maker, 'POST', `/v1/payroll-outputs/employees/${e}/loans`, { loanKind: 'ADVANCE', currencyCode: 'INR', principal: '1000.00', purpose: 'Synthetic advance' }), 201);
     expect((await decide(maker, adv.id, { decision: 'REJECT', reason: 'x' })).json().error).toBe('NOT_INDEPENDENT');
-    expect((await decide(decider, adv.id, { decision: 'APPROVE', recoveryComponentCode: 'LN_RECOVERY', installments: [{ dueMonth: '2026-11', amount: '1000.00' }] })).json().error).toBe(
+    expect((await decide(decider, adv.id, { decision: 'APPROVE', recoveryComponentCode: 'LN_RECOVERY', installments: [{ dueMonth: thisMonth, amount: '1000.00' }] })).json().error).toBe(
       'RECOVERY_HEAD_IN_USE',
     );
     expect((await decide(decider, adv.id, { decision: 'REJECT' })).json().error).toBe('REASON_REQUIRED');
@@ -242,13 +259,13 @@ describe.runIf(isModuleActive('payroll-outputs'))('loans and advances (FR-034, T
     expect((await ok<{ replayed: boolean }>(await disburse(disburser))).replayed).toBe(true);
 
     // Recovery: never from an unprocessed run; once per processed record; the balance falls; fully recovered closes it.
-    const nov = await recoveryMonth(dept, '2026-11', e, '3000.00');
-    expect((await h.call(recoverer, 'POST', `/v1/payroll-outputs/runs/${nov}/loan-recoveries`)).json().error).toBe('RUN_NOT_PROCESSED');
-    await submitAndApprove(h, { preparer, reviewer, approver }, nov);
-    await processRun(h, processor, nov);
-    expect(await ok(await h.call(recoverer, 'POST', `/v1/payroll-outputs/runs/${nov}/loan-recoveries`))).toMatchObject({ recognised: 1, closed: 0, exceptions: [], done: true });
-    expect(await ok(await h.call(recoverer, 'POST', `/v1/payroll-outputs/runs/${nov}/loan-recoveries`))).toMatchObject({ recognised: 0, done: true });
-    expect(await loanOf(decider, req.id)).toMatchObject({ state: 'DISBURSED', recovered: '3000.0000', outstanding: '3000.0000', recoveries: [{ periodCode: '2026-11', amount: '3000.0000' }] });
+    const first = await recoveryMonth(dept, thisMonth, e, '3000.00');
+    expect((await h.call(recoverer, 'POST', `/v1/payroll-outputs/runs/${first}/loan-recoveries`)).json().error).toBe('RUN_NOT_PROCESSED');
+    await submitAndApprove(h, { preparer, reviewer, approver }, first);
+    await processRun(h, processor, first);
+    expect(await ok(await h.call(recoverer, 'POST', `/v1/payroll-outputs/runs/${first}/loan-recoveries`))).toMatchObject({ recognised: 1, closed: 0, exceptions: [], done: true });
+    expect(await ok(await h.call(recoverer, 'POST', `/v1/payroll-outputs/runs/${first}/loan-recoveries`))).toMatchObject({ recognised: 0, done: true });
+    expect(await loanOf(decider, req.id)).toMatchObject({ state: 'DISBURSED', recovered: '3000.0000', outstanding: '3000.0000', recoveries: [{ periodCode: thisMonth, amount: '3000.0000' }] });
     // The database binds a recovery to the processed line of the loan's head, at its exact amount, within the balance.
     const rec = await h.one<{ payroll_record_id: string; payroll_line_id: string; run_id: string }>(`select payroll_record_id, payroll_line_id, run_id from payroll_loan_recovery where loan_id = $1`, [req.id]);
     await expect(
@@ -259,18 +276,18 @@ describe.runIf(isModuleActive('payroll-outputs'))('loans and advances (FR-034, T
       ),
     ).rejects.toThrow();
     await expect(h.db.query(`update payroll_loan_recovery set amount = 1 where loan_id = $1`, [req.id])).rejects.toThrow();
-    const dec = await recoveryMonth(dept, '2026-12', e, '3000.00');
-    await submitAndApprove(h, { preparer, reviewer, approver }, dec);
-    await processRun(h, processor, dec);
+    const second = await recoveryMonth(dept, nextMonth, e, '3000.00');
+    await submitAndApprove(h, { preparer, reviewer, approver }, second);
+    await processRun(h, processor, second);
     // Two connections at once: the recovery is recognised once and the loan closed once.
-    const both = await Promise.all([0, 1].map(async () => ok<{ recognised: number; closed: number }>(await h.call(recoverer, 'POST', `/v1/payroll-outputs/runs/${dec}/loan-recoveries`))));
+    const both = await Promise.all([0, 1].map(async () => ok<{ recognised: number; closed: number }>(await h.call(recoverer, 'POST', `/v1/payroll-outputs/runs/${second}/loan-recoveries`))));
     expect(both.reduce((n, r) => n + r.recognised, 0)).toBe(1);
     expect(both.reduce((n, r) => n + r.closed, 0)).toBe(1);
     // TN15: terms, schedule, recoveries and the remaining balance; no reviewer identities.
     const own = await ok<{ items: (Loan & Record<string, unknown>)[]; interest: { status: string }; earlySettlement: { status: string } }>(await h.call(me, 'GET', '/v1/me/loans'));
     const mine = own.items.find((i) => i.id === req.id)!;
-    expect(mine).toMatchObject({ state: 'CLOSED', recovered: '6000.0000', outstanding: '0.0000', installments: [{ dueMonth: '2026-11' }, { dueMonth: '2026-12' }] });
-    expect(mine.recoveries.map((r) => r.periodCode)).toEqual(['2026-11', '2026-12']);
+    expect(mine).toMatchObject({ state: 'CLOSED', recovered: '6000.0000', outstanding: '0.0000', installments: [{ dueMonth: thisMonth }, { dueMonth: nextMonth }] });
+    expect(mine.recoveries.map((r) => r.periodCode)).toEqual([thisMonth, nextMonth]);
     expect(Object.keys(mine)).not.toContain('decidedBy');
     expect(own).toMatchObject({ interest: { status: 'NOT_CONFIGURED' }, earlySettlement: { status: 'RECORDED_BY_HR' } });
     expect(own.items.find((i) => i.id === adv.id)).toMatchObject({ state: 'REJECTED', decisionReason: 'Synthetic: one loan at a time' });
@@ -304,7 +321,7 @@ describe.runIf(isModuleActive('payroll-outputs'))('loans and advances (FR-034, T
     expect((await h.call(foreign, 'POST', `/v1/payroll-outputs/employees/${e}/loans`, { loanKind: 'ADVANCE', currencyCode: 'INR', principal: '1.00', purpose: 'x' })).statusCode).toBe(404);
     expect((await ok<{ items: unknown[] }>(await h.call(foreign, 'GET', '/v1/payroll-outputs/loans'))).items).toEqual([]);
 
-    await ok(await decide(decider, req.id, { decision: 'APPROVE', recoveryComponentCode: 'LN_RECOVERY', installments: [{ dueMonth: '2026-11', amount: '1000.00' }] }));
+    await ok(await decide(decider, req.id, { decision: 'APPROVE', recoveryComponentCode: 'LN_RECOVERY', installments: [{ dueMonth: thisMonth, amount: '1000.00' }] }));
     const doc = await evidenceDocument(h, uploader, verifier, e);
     const disburse = async (a: TestActor, evidenceKey: string) =>
       h.call(a, 'POST', `/v1/payroll-outputs/loans/${req.id}/disbursement`, {
@@ -323,7 +340,7 @@ describe.runIf(isModuleActive('payroll-outputs'))('loans and advances (FR-034, T
     await expect(h.db.query(`update payroll_loan set state = 'APPROVED' where id = $1`, [req.id])).rejects.toThrow(/invalid loan transition/);
 
     // Another company reads nothing of a run either.
-    const run = await recoveryMonth(dept, '2026-11', e, '100.00');
+    const run = await recoveryMonth(dept, thisMonth, e, '100.00');
     expect((await h.call(foreign, 'POST', `/v1/payroll-outputs/runs/${run}/loan-recoveries`)).statusCode).toBe(404);
   });
 

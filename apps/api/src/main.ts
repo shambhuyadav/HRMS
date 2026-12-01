@@ -1,7 +1,8 @@
 // Production API entry point (NODE_ENV=production; server.ts is the development one). Everything production needs comes from the
 // environment and is checked here or by buildApp before the server listens:
 //   DATABASE_URL                 PostgreSQL
-//   SESSION_TOKEN_SECRET         HS256 secret of the HRMS session tokens (32+ characters; auth/tokens.ts)
+//   SESSION_TOKEN_SECRET         HS256 secret of the HRMS session tokens (32+ characters, not an example value and not the development
+//                                secret: config.ts; auth/tokens.ts)
 //   OIDC_ISSUER, OIDC_CLIENT_ID  the sign-in provider (ADR-06; owner decision of 9 Nov 2026: Keycloak); optionally OIDC_DISCOVERY_URL and
 //                                OIDC_JWKS_URI (an internal address of the same provider), OIDC_REQUIRE_MFA, OIDC_MFA_AMR, OIDC_MFA_ACR
 //   HRMS_FIELD_KEYS              keys of the protected private values (ADR-11)
@@ -15,7 +16,7 @@
 // The development sign-in, the synthetic scanner and the in-request scan are refused in production by buildApp.
 import { buildApp } from './app.js';
 import { keycloakAdminConfigFromEnv, keycloakIdentityAdmin } from './auth/identity-admin.js';
-import { assertNumericSettings } from './config.js';
+import { assertNumericSettings, sessionSecretProblem } from './config.js';
 import { type OidcProvider, oidcConfigFromEnv, oidcProvider } from './auth/oidc.js';
 import { sessionTokenVerifier } from './auth/tokens.js';
 import { createPool } from './db/pool.js';
@@ -33,7 +34,9 @@ const required = (name: string) => {
 assertNumericSettings();
 const databaseUrl = required('DATABASE_URL');
 const secret = required('SESSION_TOKEN_SECRET');
-if (secret.length < 32) throw new Error('SESSION_TOKEN_SECRET must be at least 32 characters');
+// Too short, an example value or the development secret: refused before anything starts (config.ts).
+const secretProblem = sessionSecretProblem(secret);
+if (secretProblem) throw new Error(secretProblem);
 const tokens = { issuer: process.env.SESSION_TOKEN_ISSUER?.trim() || 'hrms', audience: 'hrms-api', secret };
 const oidcConfig = oidcConfigFromEnv();
 if (!oidcConfig) throw new Error('OIDC_ISSUER and OIDC_CLIENT_ID must be set');

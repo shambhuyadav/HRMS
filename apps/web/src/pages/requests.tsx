@@ -8,5 +8,5 @@
 export { EvidenceChoice, EvidenceError, EvidenceList, type Evidence, WorkTaskEvidence } from './requests/evidence';
 export { WorkRequestsPage } from './requests/own-requests';
 export { canRaiseAgain, followedRequests, RaiseAgainNote, RaisedAgainHint } from './requests/raise-again';
-export { KIND_LABEL, ownRecordInScope, ownRecordNotFound } from './requests/shared';
+export { KIND_LABEL, OwnRecordElsewhere, ownRecordInScope, ownRecordNotFound } from './requests/shared';
 export { describeWindow } from './requests/window';

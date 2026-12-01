@@ -6,7 +6,7 @@ What runs where, on one server (Ubuntu 22.04 or 24.04, 4 GB RAM or more):
 |---|---|---|
 | nginx | system package; Let's Encrypt certificate for the domain (self-signed with an IP address only) | 80 → 443 (public) |
 | Web app | built files of the release, in `/var/www/html/HRMS/public` (site: `/etc/nginx/sites-available/hrms`, enabled in `sites-enabled`) | via nginx `/` |
-| HRMS API | `hrms-api.service` → `apps/api/src/main.ts` (NODE_ENV=production) | 127.0.0.1:3000, via nginx `/v1/`, `/sign-in/`, `/health`, `/ready` |
+| HRMS API | `hrms-api.service` → `apps/api/src/main.ts` (NODE_ENV=production) | 127.0.0.1:3000, via nginx `/v1/`, `/sign-in/`, `/health`, `/ready`, `/health/worker` |
 | Worker | `hrms-worker.service` → `apps/api/src/worker-main.ts` (scheduler, malware scans) | — |
 | Sign-in provider | Keycloak in Docker, `hrms-keycloak.service`, realm `hrms`, client `hrms-web` | 127.0.0.1:8080, via nginx `/kc/` |
 | PostgreSQL 16 | system package; databases `hrms` and `keycloak` | 127.0.0.1:5432 |
@@ -175,7 +175,14 @@ systemctl status hrms-api hrms-worker hrms-keycloak nginx postgresql clamav-daem
 journalctl -u hrms-api -f          # API log (JSON, one line per request)
 journalctl -u hrms-worker -f       # scheduler and scans
 curl -s http://127.0.0.1:3000/ready
+curl -s http://127.0.0.1:3000/health/worker
 ```
+
+For an outside uptime monitor, watch `https://<the site>/health/worker` as well as `/health`. It answers 200 `{"status":"ok"}`, or
+503 with one reason word: `WORKER_SILENT` when no worker has ticked for 5 minutes (`systemctl status hrms-worker`), or
+`SCANS_WAITING` when an upload has waited over an hour for its malware scan (look at `clamav-daemon` and the worker's log). Both
+limits are settings (`WORKER_SILENT_AFTER_MS`, `SCAN_WAIT_ALERT_MS` in `/etc/hrms/hrms.env`). Waiting files are never served, so
+a 503 here means late scans, not exposed files (apps/api/src/worker/heartbeat.ts).
 
 Keycloak's own administration (the master realm) is closed to the internet by nginx; only the hrms realm's console is reachable.
 Keycloak's super-administrator is `hrms-kc-admin` (password `KEYCLOAK_ADMIN_PASSWORD` in `/etc/hrms/secrets.env`), used on the server

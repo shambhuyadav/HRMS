@@ -13,7 +13,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { api, fileToBase64, formatAmount, pinSession } from '../../api';
 import { useSession } from '../../session';
 import { Empty, ErrorNote, Section, StateBadge } from '../../ui';
-import { canRaiseAgain, followedRequests, RaiseAgainNote, RaisedAgainHint } from '../requests';
+import { canRaiseAgain, followedRequests, OwnRecordElsewhere, ownRecordInScope, ownRecordNotFound, RaiseAgainNote, RaisedAgainHint } from '../requests';
 
 // ---------------------------------------------------------------------------------------------------------
 // Expenses (FR-070-FR-077): draft with lines, submit, own claims.
@@ -80,9 +80,11 @@ export function ExpensesPage() {
   const { me, can } = useSession();
   const qc = useQueryClient();
   const employeeId = me?.employeeId;
+  // As on the Leave page: a team or assigned scope leaves the own record out, so its claims are not asked for there.
+  const own = !!employeeId && ownRecordInScope(me?.scopeKind);
   const claims = useQuery({
     queryKey: ['claims', employeeId],
-    enabled: !!employeeId,
+    enabled: own,
     queryFn: () => api<{ items: { id: string; purpose: string; state: string; paymentState: string; claimedTotal: string; currency: string; version: number; predecessorRequestId?: string | null }[] }>(`/v1/employees/${employeeId}/expense-claims`),
   });
   const categories = useQuery({
@@ -244,6 +246,9 @@ export function ExpensesPage() {
   const basisOf = (code: string) => categoryList.find((c) => c.code === code)?.limitBasis;
 
   if (!employeeId) return <Empty>No employee record is linked to this account.</Empty>;
+  if (!own || ownRecordNotFound(claims.error)) {
+    return <OwnRecordElsewhere title="My claims" notice="Your own expense claims are not in this role’s scope." then="to see them or make a claim" />;
+  }
   return (
     <>
       {can('expense.draft.operational') && (
